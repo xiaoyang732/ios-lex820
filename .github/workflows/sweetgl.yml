@@ -24,7 +24,11 @@ jobs:
           sudo xcode-select -s "$XC"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-          mkdir -p research/tools
+          brew install bison flex
+          mkdir -p research/tools/bin
+          ln -sf "$(brew --prefix bison)/bin/bison" research/tools/bin/bison
+          ln -sf "$(brew --prefix flex)/bin/flex" research/tools/bin/flex
+          research/tools/bin/bison --version
           python3 -m venv research/tools/venv
           research/tools/venv/bin/pip install --upgrade pip
           research/tools/venv/bin/pip install meson ninja mako pyyaml packaging
