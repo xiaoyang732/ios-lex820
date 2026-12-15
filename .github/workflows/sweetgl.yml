@@ -27,7 +27,7 @@ jobs:
           mkdir -p research/tools
           python3 -m venv research/tools/venv
           research/tools/venv/bin/pip install --upgrade pip
-          research/tools/venv/bin/pip install meson ninja mako pyyaml
+          research/tools/venv/bin/pip install meson ninja mako pyyaml packaging
 
       - name: Clone and patch Mesa
         run: |
