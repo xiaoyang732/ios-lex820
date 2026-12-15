@@ -1,0 +1,72 @@
+name: sweetgl
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tools/sweetgl/**"
+      - ".github/workflows/sweetgl.yml"
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup toolchain and Python deps
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          mkdir -p research/tools
+          python3 -m venv research/tools/venv
+          research/tools/venv/bin/pip install --upgrade pip
+          research/tools/venv/bin/pip install meson ninja mako pyyaml
+
+      - name: Clone and patch Mesa
+        run: |
+          git clone --depth 1 --branch mesa-25.1.9 https://github.com/mesa3d/mesa.git research/mesa
+          git -C research/mesa apply "$PWD/tools/sweetgl/mesa.patch"
+
+      - name: Generate ios-cross.txt and build sweetgl.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC=$(xcrun --sdk iphoneos --find clang)
+          CXX=$(xcrun --sdk iphoneos --find clang++)
+          AR=$(xcrun --sdk iphoneos --find ar)
+          STRIP=$(xcrun --sdk iphoneos --find strip)
+          cat > research/ios-cross.txt <<EOF
+[binaries]
+c = ['$CC', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+cpp = ['$CXX', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+objc = ['$CC', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+ar = '$AR'
+strip = '$STRIP'
+pkg-config = 'false'
+
+[built-in options]
+c_args = ['-I$PWD/tools/sweetgl/include']
+cpp_args = ['-I$PWD/tools/sweetgl/include']
+
+[host_machine]
+system = 'darwin'
+subsystem = 'ios'
+cpu_family = 'aarch64'
+cpu = 'arm64'
+endian = 'little'
+EOF
+          CROSS="$PWD/research/ios-cross.txt" sh tools/sweetgl/mesa-setup.sh
+          sh tools/sweetgl/build.sh
+          ls -lh tools/sweetgl/out/sweetgl*.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sweetgl
+          path: |
+            tools/sweetgl/out/sweetgl.dylib
+            tools/sweetgl/out/sweetgl-unpadded.dylib
+          retention-days: 7

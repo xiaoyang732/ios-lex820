@@ -3,11 +3,12 @@
 # gallium freedreno + GLES, no window system, no LLVM -> research/mesa-ios.
 set -e
 R=$(cd "$(dirname "$0")/../.." && pwd)
-export DEVELOPER_DIR=$R/research/xcode15/Xcode.app/Contents/Developer
+export DEVELOPER_DIR=${DEVELOPER_DIR:-$(xcode-select -p)}
 export PATH=$R/research/tools/venv/bin:$R/research/tools/bin:$PATH
+CROSS=${CROSS:-$R/tools/sweetgl/ios-cross.txt}
 cd "$R/research/mesa"
 rm -rf ../mesa-ios
-meson setup ../mesa-ios --cross-file "$R/tools/sweetgl/ios-cross.txt" \
+meson setup ../mesa-ios --cross-file "$CROSS" \
 	--buildtype=release -Db_ndebug=true -Ddefault_library=static \
 	-Dplatforms= -Degl=disabled -Dglx=disabled -Dgbm=disabled \
 	-Dgallium-drivers=freedreno -Dvulkan-drivers= -Dfreedreno-kmds=msm \
