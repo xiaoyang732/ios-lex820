@@ -1,0 +1,562 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 0c548d1..b0667a2 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -1,15 +1,13 @@
+ /*
+- * Minimal polled keys for the Pixel 1 (sailfish, MSM8996). Call once after
+- * the scheduler is running. Every 20 ms:
+- *   power        PM8994 (SID 0) PON RT_STS 0x810 bit 0 (KPDPWR), read through
+- *                the SPMI PMIC arbiter v2 observer channel
+- *   volume up    TLMM GPIO 126, active low
+- *   volume down  TLMM GPIO 121, active low -> reported as Home (the iPhone 8
+- *                userland needs a Home button; the Pixel has none)
++ * Minimal polled keys for the LeEco Le Max 2 (lex820, MSM8996). Call once
++ * after the scheduler is running. Every 20 ms:
++ *   power        PM8994 (SID 0) PON RT_STS 0x810 bit 0 (KPDPWR)
++ *   volume down  PM8994 (SID 0) PON RT_STS 0x810 bit 1 (RESIN) -> reported as
++ *                Home (the iPhone 8 userland needs a Home button)
++ *   volume up    PM8994 (SID 0) GPIO 2 (0xc100) INT_RT_STS 0x10 bit 0, active low
+  * Keys only read the PMIC (EXT_READL on an observer channel);
+  * sweet_pmic_write (the battery's charger setup) writes through the
+- * peripheral's own channel. The volume GPIOs only get their pull-up (as Linux's
+- * tlmm_gpio_key_active pinctrl) if the bootloader left them without one.
++ * peripheral's own channel.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -34,15 +32,13 @@ bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
+ #define KEYS_CHNLS_PA    0x04400000u     /* write channels, EE 0 */
+ #define KEYS_APIDS       256u            /* core is 0xc00: map 0x800 + 4n */
+ #define KEYS_PON_RT      0x0810u
++#define KEYS_VOLUP_PPID  0x0c1u          /* PM8994 SID 0 GPIO 2 (0xc100) */
++#define KEYS_VOLUP_RT    0x10u           /* INT_RT_STS bit 0, active low */
+ #define KEYS_NO_APID     0xffffu
+-/* pinctrl@1010000, one 4 KiB tile per GPIO: CFG +0, IN_OUT +4 */
+-#define KEYS_TLMM_PA     0x01010000u
+-#define KEYS_GPIO_VOLUP  126u
+-#define KEYS_GPIO_VOLDN  121u
+ 
+ enum { KEY_POWER = 0, KEY_VOLUP = 1, KEY_HOME = 3 };
+ 
+-static vm_offset_t keys_core, keys_obs, keys_cnfg, keys_volup, keys_voldn;
++static vm_offset_t keys_core, keys_obs, keys_cnfg;
+ static uint16_t keys_pon_apid = KEYS_NO_APID;
+ static uint32_t keys_version, keys_last_status;
+ static bool keys_started;
+@@ -201,24 +197,6 @@ sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val)
+ 	return ok;
+ }
+ 
+-static vm_offset_t
+-keys_gpio_map(uint32_t gpio)
+-{
+-	vm_offset_t tile = ml_io_map(KEYS_TLMM_PA + 0x1000u * gpio, 0x1000);
+-	if (tile == 0) {
+-		return 0;
+-	}
+-	uint32_t cfg = keys_rd(tile, 0);
+-	printf("SWEET KEYS: gpio%u cfg=%#x in=%u\n", gpio, cfg, keys_rd(tile, 4) & 1u);
+-	if ((cfg & 3u) != 3u || (cfg & 0x200u) != 0) {
+-		/* function 0 (GPIO), input, 2 mA, pull-up */
+-		*(volatile uint32_t *)tile = 3u;
+-		__asm__ volatile("dsb sy" ::: "memory");
+-		printf("SWEET KEYS: gpio%u set to input pull-up (cfg %#x)\n", gpio, keys_rd(tile, 0));
+-	}
+-	return tile;
+-}
+-
+ static void
+ keys_wait(void)
+ {
+@@ -237,18 +215,20 @@ keys_thread(void *arg, wait_result_t result)
+ 	(void)arg;
+ 	(void)result;
+ 	for (;;) {
+-		uint8_t pon = 0;
++		uint8_t pon = 0, vup = 0;
+ 		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
++		bool vok = sweet_pmic_read(KEYS_VOLUP_PPID, KEYS_VOLUP_RT, &vup);
+ 		int now[3] = {
+ 			!!(pon & 1u),
+-			!(keys_rd(keys_volup, 4) & 1u),
+-			!(keys_rd(keys_voldn, 4) & 1u),
++			!(vup & 1u),
++			!!(pon & 2u),
+ 		};
++		bool valid[3] = { pok, vok, pok };
+ 		if (!pok && keys_pon_apid != KEYS_NO_APID && (errors++ % 250u) == 0) {
+ 			printf("SWEET KEYS: PON read error arb-status=%#x\n", keys_last_status);
+ 		}
+ 		for (int k = 0; k < 3; ++k) {
+-			if ((k != 0 || pok) && now[k] != state[k]) {
++			if (valid[k] && now[k] != state[k]) {
+ 				state[k] = now[k];
+ 				printf("SWEET KEYS: key=%d down=%d\n", code[k], state[k]);
+ 				sweet_hid_key(code[k], state[k]);
+@@ -274,9 +254,7 @@ sweet_keys_init(void)
+ 	}
+ 	keys_core = ml_io_map(KEYS_CORE_PA, 0x1000);
+ 	keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
+-	keys_volup = keys_gpio_map(KEYS_GPIO_VOLUP);
+-	keys_voldn = keys_gpio_map(KEYS_GPIO_VOLDN);
+-	if (!keys_core || !keys_cnfg || !keys_volup || !keys_voldn) {
++	if (!keys_core || !keys_cnfg) {
+ 		printf("SWEET KEYS: MMIO mapping failed\n");
+ 		return;
+ 	}
+@@ -292,10 +270,11 @@ sweet_keys_init(void)
+ 			keys_pon_apid = KEYS_NO_APID;
+ 		}
+ 	}
+-	uint8_t pon = 0;
++	uint8_t pon = 0, vup = 0;
+ 	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+-	printf("SWEET KEYS: arb=%#x pon-apid=%u pon=%#x/%d (Home = volume down)\n",
+-	    keys_version, keys_pon_apid, pon, pok);
++	bool vok = sweet_pmic_read(KEYS_VOLUP_PPID, KEYS_VOLUP_RT, &vup);
++	printf("SWEET KEYS: arb=%#x pon-apid=%u pon=%#x/%d volup-pmic=%d/%#x (Home = volume down RESIN)\n",
++	    keys_version, keys_pon_apid, pon, pok, vok ? 1 : 0, vup);
+ 	if (!pok) {
+ 		printf("SWEET KEYS: power key unreadable; volume keys only\n");
+ 		keys_pon_apid = KEYS_NO_APID;
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 3f2c89d..ab3cb3d 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1,23 +1,15 @@
+ /*
+- * Pixel 1 (sailfish) touch: Synaptics S3708 (RMI4, F12 2D sensor) at I2C
+- * 0x20 on BLSP1 QUP3 (0x7577000), polled. Call once after the scheduler is
+- * running; all work runs on one thread.
+- *   clocks   GCC BLSP1 AHB vote (0x352004 bit 17) + QUP3 I2C branch
+- *            (0x31d008), source XO 19.2 MHz (Linux clock-gcc-8996.c)
+- *   pins     TLMM 47/48 SDA/SCL function 3 (blsp_i2c3, 8 mA, no pull),
+- *            125 attention (active low) and 89 reset (active low), 16 mA
+- *            pull-up (DT ts_active); 80 is the board I2C mux (HTC
+- *            synaptics_dsx_htc_2.6 "switch-gpio": 0 = AP, 1 = sensor hub).
+- *   power    no supplies in the DT: Linux has PM8994 L6/L18/L23 1.8 V,
+- *            L17 3.3 V, L19 2.85 V always-on (RPM); ABL leaves them off and
+- *            SDA/SCL read 0. Voted on through the RPM (sweet_rpm.c) unless
+- *            boot-arg sweetrpm=0.
+- *   I2C      QUP FIFO mode with v1 tags, 400 kHz, polled (mainline Linux
+- *            i2c-qup.c qup_i2c_xfer v1 path)
+- *   RMI4     PDT scan on page 0, F12 layout from query 5/8 like Linux
+- *            synaptics_dsx_core.c synaptics_rmi4_f12_init
+- * Coordinates are panel pixels (F12 max 1079 x 1919). Writes to the IC: the
+- * page select, the F01 interrupt enable.
++ * LeEco Le Max 2 (lex820) touch: Atmel maXTouch T100 (atmel_mxt_ts) at I2C
++ * 0x4a on BLSP2 QUP6 (0x75ba000). Call once after the scheduler is running;
++ * all work runs on one thread.
++ *   clocks   GCC BLSP2 AHB vote (0x352004 bit 15) + QUP6 I2C branch
++ *            (0x330008), RCGR (0x330020) on XO 19.2 MHz (Linux gcc-msm8996.c)
++ *   pins     TLMM 87/88 SDA/SCL function 3 (blsp_i2c12, 2 mA, no pull),
++ *            125 attention (active low), 89 reset (active low)
++ *   power    PM8994 L14 1.8 V (vdd_io), L22 3.3 V (avdd) via RPM (sweet_rpm.c)
++ *   I2C      QUP FIFO mode with v1 tags, 400 kHz, polled (mainline i2c-qup.c)
++ *   mXT      Info block + object table scan (T44 msg count, T5 msg, T100)
++ * Coordinates are panel pixels (0..1439 x 0..2559). Read-only on the IC.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -38,15 +30,14 @@ extern bool sweet_rpm_ldoa(unsigned ldo, uint32_t uv);
+ void sweet_touch_init(void);
+ 
+ #define TOUCH_GCC_VOTE_PA 0x00352000u   /* +4: APCS_CLOCK_BRANCH_ENA_VOTE */
+-#define TOUCH_GCC_QUP_PA  0x0031d000u   /* +8: QUP3 I2C CBCR, +0x20: RCGR */
+-#define TOUCH_QUP_PA      0x07577000u
++#define TOUCH_GCC_QUP_PA  0x00330000u   /* +8: BLSP2 QUP6 I2C CBCR, +0x20: RCGR */
++#define TOUCH_QUP_PA      0x075ba000u
+ #define TOUCH_TLMM_PA     0x01010000u   /* one 4 KiB tile per GPIO: CFG +0, IN_OUT +4 */
+-#define TOUCH_SDA         47u
+-#define TOUCH_SCL         48u
++#define TOUCH_SDA         87u
++#define TOUCH_SCL         88u
+ #define TOUCH_RESET       89u
+ #define TOUCH_ATTN        125u
+-#define TOUCH_SWITCH      80u
+-#define TOUCH_ADDR        0x20u
++#define TOUCH_ADDR        0x4au
+ #define TOUCH_MAX         10u
+ 
+ /* QUP registers (mainline i2c-qup.c) */
+@@ -93,11 +84,12 @@ static int touch_sleep_chan;
+ 
+ static struct {
+ 	bool started;
+-	vm_offset_t vote, gccqup, qup, gpio[5];
++	vm_offset_t vote, gccqup, qup, gpio[4];
+ 	unsigned rx_max;        /* data bytes per read that fit the input FIFO */
+-	uint8_t f01_data, f01_ctrl, f12_data, f12_ctrl, f12_query;
+-	uint8_t f12_data1, f12_data15, f12_bit, irq_bytes;
+-	unsigned objects;
++	uint16_t t44_addr, t5_addr;
++	uint8_t t5_msg_size, t100_min_id, t100_max_id;
++	uint32_t cur_mask;
++	int cur_x[TOUCH_MAX], cur_y[TOUCH_MAX];
+ 	uint32_t active;
+ 	int x[TOUCH_MAX], y[TOUCH_MAX];
+ 	uint32_t last_status, last_err;
+@@ -172,7 +164,7 @@ touch_irq_wait(unsigned ms)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+-/* idx into st.gpio: 0 SDA, 1 SCL, 2 reset, 3 attention, 4 I2C mux; ma 2..16 */
++/* idx into st.gpio: 0 SDA, 1 SCL, 2 reset, 3 attention; ma 2..16 */
+ static void
+ touch_gpio(unsigned idx, unsigned func, unsigned pull, unsigned ma, bool out, bool high)
+ {
+@@ -186,8 +178,17 @@ touch_gpio(unsigned idx, unsigned func, unsigned pull, unsigned ma, bool out, bo
+ static bool
+ touch_clocks(void)
+ {
+-	touch_wr(st.vote, 4, touch_rd(st.vote, 4) | (1u << 17));      /* BLSP1 AHB */
+-	touch_wr(st.gccqup, 8, touch_rd(st.gccqup, 8) | 1u);         /* QUP3 I2C */
++	touch_wr(st.vote, 4, touch_rd(st.vote, 4) | (1u << 15));      /* BLSP2 AHB */
++	uint32_t cfg = touch_rd(st.gccqup, 0x24);
++	if ((cfg & 0x71fu) != 0) {
++		/* XO parent 0, HID divider 0 => 19.2 MHz */
++		touch_wr(st.gccqup, 0x24, cfg & ~0x71fu);
++		touch_wr(st.gccqup, 0x20, touch_rd(st.gccqup, 0x20) | 1u);
++		for (unsigned i = 0; i < 1000 && (touch_rd(st.gccqup, 0x20) & 1u); i++) {
++			delay(1);
++		}
++	}
++	touch_wr(st.gccqup, 8, touch_rd(st.gccqup, 8) | 1u);         /* QUP6 I2C */
+ 	for (unsigned i = 0; i < 1000; i++) {
+ 		if (!(touch_rd(st.gccqup, 8) & (1u << 31))) {
+ 			printf("SWEET TOUCH: clocks on (vote=%#x cbcr=%#x rcgr=%#x/%#x)\n",
+@@ -197,7 +198,7 @@ touch_clocks(void)
+ 		}
+ 		delay(1);
+ 	}
+-	printf("SWEET TOUCH: QUP3 I2C clock stays off (cbcr=%#x)\n", touch_rd(st.gccqup, 8));
++	printf("SWEET TOUCH: BLSP2 QUP6 I2C clock stays off (cbcr=%#x)\n", touch_rd(st.gccqup, 8));
+ 	return false;
+ }
+ 
+@@ -309,33 +310,13 @@ qup_msg(bool rd, uint8_t *buf, unsigned len)
+ }
+ 
+ static int
+-rmi_write(uint8_t reg, const uint8_t *data, unsigned n)
+-{
+-	uint8_t b[4] = {reg};
+-	for (unsigned i = 0; i < n && i < 3; i++) {
+-		b[1 + i] = data[i];
+-	}
+-	return qup_msg(false, b, 1 + MIN(n, 3u));
+-}
+-
+-/* Page 0 only: everything used here (F01, F12) lives there. */
+-static int
+-rmi_read(uint8_t reg, uint8_t *buf, unsigned n)
++mxt_read(uint16_t reg, uint8_t *buf, unsigned n)
+ {
+-	int err = qup_msg(false, &reg, 1);
++	uint8_t a[2] = {(uint8_t)(reg & 0xffu), (uint8_t)(reg >> 8)};
++	int err = qup_msg(false, a, 2);
+ 	return err ? err : qup_msg(true, buf, n);
+ }
+ 
+-static unsigned
+-bits(const uint8_t *m, unsigned n)
+-{
+-	unsigned c = 0;
+-	for (unsigned i = 0; i < n; i++) {
+-		c += (m[i / 8] >> (i % 8)) & 1u;
+-	}
+-	return c;
+-}
+-
+ static bool
+ qup_init(void)
+ {
+@@ -358,70 +339,67 @@ qup_init(void)
+ }
+ 
+ static bool
+-rmi_init(void)
++mxt_init(void)
+ {
+-	uint8_t page0 = 0, e[6];
+-	int err = rmi_write(0xff, &page0, 1);
++	uint8_t info[7] = {0};
++	int err = mxt_read(0x0000, info, sizeof(info));
+ 	if (err) {
+-		printf("SWEET TOUCH: page select err=%d status=%#x flags=%#x\n", err, st.last_status, st.last_err);
++		printf("SWEET TOUCH: mXT info read err=%d status=%#x flags=%#x\n",
++		    err, st.last_status, st.last_err);
+ 		return false;
+ 	}
+-	unsigned irq = 0;
+-	bool f01 = false, f12 = false;
+-	for (unsigned a = 0xe9; a >= 0x0a; a -= 6) {
+-		if ((err = rmi_read((uint8_t)a, e, 6))) {
+-			printf("SWEET TOUCH: PDT read @%#x err=%d\n", a, err);
++	unsigned nobjs = info[6];
++	if (nobjs == 0 || nobjs > 128) {
++		printf("SWEET TOUCH: mXT bad nobjs=%u (fam=%#x var=%#x)\n", nobjs, info[0], info[1]);
++		return false;
++	}
++	st.t44_addr = 0;
++	st.t5_addr = 0;
++	st.t5_msg_size = 0;
++	st.t100_min_id = 0;
++	st.t100_max_id = 0;
++	unsigned rid = 1;
++	for (unsigned i = 0; i < nobjs; i++) {
++		uint8_t e[6] = {0};
++		if ((err = mxt_read((uint16_t)(7u + i * 6u), e, sizeof(e)))) {
++			printf("SWEET TOUCH: mXT obj[%u] read err=%d status=%#x\n", i, err, st.last_status);
+ 			return false;
+ 		}
+-		if (e[5] == 0) {
+-			break;
+-		}
+-		printf("SWEET TOUCH: F%02x query=%#x cmd=%#x ctrl=%#x data=%#x irqs=%u (bit %u)\n",
+-		    e[5], e[0], e[1], e[2], e[3], e[4] & 7u, irq);
+-		if (e[5] == 0x01) {
+-			f01 = true;
+-			st.f01_ctrl = e[2];
+-			st.f01_data = e[3];
+-		} else if (e[5] == 0x12) {
+-			f12 = true;
+-			st.f12_query = e[0];
+-			st.f12_ctrl = e[2];
+-			st.f12_data = e[3];
+-			st.f12_bit = (uint8_t)irq;
++		uint8_t type = e[0];
++		uint16_t addr = (uint16_t)(e[1] | ((uint16_t)e[2] << 8));
++		unsigned size = (unsigned)e[3] + 1u;
++		unsigned inst = (unsigned)e[4] + 1u;
++		unsigned rids = (unsigned)e[5];
++		if (type == 44) {
++			st.t44_addr = addr;
++		} else if (type == 5) {
++			st.t5_addr = addr;
++			st.t5_msg_size = (uint8_t)(size > 1u ? size - 1u : size);
++		} else if (type == 100 && rids > 0) {
++			st.t100_min_id = (uint8_t)rid;
++			st.t100_max_id = (uint8_t)(rid + inst * rids - 1u);
+ 		}
+-		irq += e[4] & 7u;
+-	}
+-	if (!f01 || !f12) {
+-		printf("SWEET TOUCH: no F01/F12 on page 0\n");
+-		return false;
+-	}
+-	/* Only the byte with the F12 bit: reading on runs into the F12 packet register. */
+-	st.irq_bytes = (uint8_t)(st.f12_bit / 8u + 1u);
+-	/* F12 layout; byte 0 of query 5 and query 8 is a size */
+-	uint8_t q4 = 0, q5[8] = {0}, q7 = 0, q8[8] = {0}, c8[4] = {0}, c23[2] = {0};
+-	if (rmi_read(st.f12_query + 4, &q4, 1) || rmi_read(st.f12_query + 5, q5, MIN(q4, 8)) ||
+-	    rmi_read(st.f12_query + 7, &q7, 1) || rmi_read(st.f12_query + 8, q8, MIN(q7, 8))) {
+-		printf("SWEET TOUCH: F12 query read failed\n");
++		rid += inst * rids;
++	}
++	printf("SWEET TOUCH: mXT fam=%#x var=%#x fw=%#x.%#x objs=%u T44=%#x T5=%#x(%u) T100=[%u..%u]\n",
++	    info[0], info[1], info[2], info[3], nobjs, st.t44_addr, st.t5_addr, st.t5_msg_size,
++	    st.t100_min_id, st.t100_max_id);
++	if (st.t44_addr == 0 || st.t5_addr == 0 || st.t5_msg_size < 6 || st.t5_msg_size > 16 ||
++	    st.t5_msg_size > st.rx_max || st.t100_min_id == 0 || st.t100_max_id < st.t100_min_id + 2) {
++		printf("SWEET TOUCH: mXT layout unsupported\n");
+ 		return false;
+ 	}
+-	unsigned o8 = bits(q5 + 1, 8), o23 = bits(q5 + 1, 23);
+-	(void)rmi_read(st.f12_ctrl + (uint8_t)o8, c8, 4);
+-	(void)rmi_read(st.f12_ctrl + (uint8_t)o23, c23, 2);
+-	st.f12_data1 = st.f12_data + (q8[1] & 1u);
+-	bool has15 = q7 >= 3 && (q8[2] & 0x80u);
+-	st.f12_data15 = has15 ? (uint8_t)(st.f12_data + bits(q8 + 1, 15)) : 0;
+-	st.objects = MIN(MIN((unsigned)c23[1], TOUCH_MAX), st.rx_max / 8u);
+-	printf("SWEET TOUCH: F12 max %ux%u objects %u (read cap %u) data1=%#x data15=%#x irq bit %u\n",
+-	    c8[0] | c8[1] << 8, c8[2] | c8[3] << 8, c23[1], st.objects, st.f12_data1, st.f12_data15,
+-	    st.f12_bit);
+-	if (st.objects == 0) {
+-		return false;
++	/* Drain any boot/calibration messages so ATTN (gpio125) clears before IRQ attach. */
++	uint8_t cnt = 0;
++	if (mxt_read(st.t44_addr, &cnt, 1) == 0 && cnt > 0 && cnt != 0xffu) {
++		unsigned drain = MIN((unsigned)cnt, 32u);
++		for (unsigned k = 0; k < drain; k++) {
++			uint8_t msg[16] = {0};
++			if (mxt_read(st.t5_addr, msg, st.t5_msg_size) != 0 || msg[0] == 0xffu) {
++				break;
++			}
++		}
+ 	}
+-	/* Enable the F12 interrupt (F01 ctrl 1) so the attention line follows reports. */
+-	uint8_t en = 0;
+-	(void)rmi_read(st.f01_ctrl + 1, &en, 1);
+-	en |= (uint8_t)(1u << st.f12_bit);
+-	(void)rmi_write(st.f01_ctrl + 1, &en, 1);
+ 	return true;
+ }
+ 
+@@ -468,36 +446,59 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ static int
+ touch_poll(void)
+ {
+-	uint8_t status[4] = {0}, att[2] = {0}, d[TOUCH_MAX * 8];
+-	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
+-	int err = rmi_read(st.f01_data + 1, status, st.irq_bytes);        /* read clears */
+-	if (err || !(status[st.f12_bit / 8] & (1u << (st.f12_bit % 8)))) {
++	uint8_t count = 0;
++	int err = mxt_read(st.t44_addr, &count, 1);
++	if (err || count == 0 || count == 0xffu) {
+ 		return err;
+ 	}
+-	unsigned n = st.objects;
+-	if (st.f12_data15 && !(err = rmi_read(st.f12_data15, att, 2))) {
+-		unsigned hi = 0;
+-		for (unsigned i = 0; i < 16; i++) {
+-			if ((att[i / 8] >> (i % 8)) & 1u) {
+-				hi = i + 1;
++	unsigned n = MIN((unsigned)count, 32u);
++	bool changed = false;
++	for (unsigned k = 0; k < n; k++) {
++		uint8_t msg[16] = {0};
++		if ((err = mxt_read(st.t5_addr, msg, st.t5_msg_size))) {
++			return err;
++		}
++		uint8_t rid = msg[0];
++		if (rid == 0xffu) {
++			break;
++		}
++		if (rid == st.t100_min_id) {
++			/* T100 screen status: byte 1 bits [3:0] = num active touches */
++			if ((msg[1] & 0x0fu) == 0 && st.cur_mask != 0) {
++				st.cur_mask = 0;
++				changed = true;
++			}
++		} else if (rid >= (uint8_t)(st.t100_min_id + 2u) && rid <= st.t100_max_id) {
++			unsigned id = (unsigned)(rid - st.t100_min_id - 2u);
++			if (id < TOUCH_MAX) {
++				uint8_t status = msg[1];
++				uint8_t ev = status & 0x0fu;
++				bool detect = (status & 0x80u) != 0;
++				int px = (int)(msg[2] | ((unsigned)msg[3] << 8));
++				int py = (int)(msg[4] | ((unsigned)msg[5] << 8));
++				if (ev == 9u) {
++					/* DOWNUP in a single message: report down then clear */
++					st.cur_mask |= 1u << id;
++					st.cur_x[id] = px;
++					st.cur_y[id] = py;
++					touch_report(st.cur_mask, st.cur_x, st.cur_y);
++					st.cur_mask &= ~(1u << id);
++					changed = true;
++				} else if (detect && ev != 5u && ev != 7u) {
++					st.cur_mask |= 1u << id;
++					st.cur_x[id] = px;
++					st.cur_y[id] = py;
++					changed = true;
++				} else {
++					st.cur_mask &= ~(1u << id);
++					changed = true;
++				}
+ 			}
+ 		}
+-		n = MIN(n, hi);
+ 	}
+-	uint32_t mask = 0;
+-	if (n && (err = rmi_read(st.f12_data1, d, n * 8))) {
+-		return err;
+-	}
+-	for (unsigned i = 0; i < n; i++) {
+-		const uint8_t *p = d + 8 * i;
+-		/* object type: 1 finger, 2 stylus, 6 glove; 3 palm and 5 hover are not touches */
+-		if (p[0] == 1 || p[0] == 2 || p[0] == 6) {
+-			mask |= 1u << i;
+-			x[i] = p[1] | p[2] << 8;
+-			y[i] = p[3] | p[4] << 8;
+-		}
++	if (changed) {
++		touch_report(st.cur_mask, st.cur_x, st.cur_y);
+ 	}
+-	touch_report(mask, x, y);
+ 	return 0;
+ }
+ 
+@@ -510,38 +511,33 @@ touch_thread(void *arg, wait_result_t result)
+ 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
+ 	printf("SWEET TOUCH: starting in %u s\n", delay_s);
+ 	touch_wait(delay_s * 1000u);
+-	static const unsigned pins[5] = {TOUCH_SDA, TOUCH_SCL, TOUCH_RESET, TOUCH_ATTN, TOUCH_SWITCH};
++	static const unsigned pins[4] = {TOUCH_SDA, TOUCH_SCL, TOUCH_RESET, TOUCH_ATTN};
+ 	st.vote = ml_io_map(TOUCH_GCC_VOTE_PA, 0x1000);
+ 	st.gccqup = ml_io_map(TOUCH_GCC_QUP_PA, 0x1000);
+ 	st.qup = ml_io_map(TOUCH_QUP_PA, 0x1000);
+-	for (unsigned i = 0; i < 5; i++) {
++	for (unsigned i = 0; i < 4; i++) {
+ 		st.gpio[i] = ml_io_map(TOUCH_TLMM_PA + 0x1000u * pins[i], 0x1000);
+ 	}
+-	if (!st.vote || !st.gccqup || !st.qup || !st.gpio[0] || !st.gpio[1] || !st.gpio[2] || !st.gpio[3] || !st.gpio[4]) {
++	if (!st.vote || !st.gccqup || !st.qup || !st.gpio[0] || !st.gpio[1] || !st.gpio[2] || !st.gpio[3]) {
+ 		printf("SWEET TOUCH: MMIO mapping failed\n");
+ 		goto out;
+ 	}
+-	printf("SWEET TOUCH: before: sda=%#x/%u scl=%#x/%u reset=%#x/%u attn=%#x/%u mux=%#x/%u\n",
++	printf("SWEET TOUCH: before: sda=%#x/%u scl=%#x/%u reset=%#x/%u attn=%#x/%u\n",
+ 	    touch_rd(st.gpio[0], 0), touch_rd(st.gpio[0], 4) & 1u, touch_rd(st.gpio[1], 0),
+ 	    touch_rd(st.gpio[1], 4) & 1u, touch_rd(st.gpio[2], 0), touch_rd(st.gpio[2], 4) & 1u,
+-	    touch_rd(st.gpio[3], 0), touch_rd(st.gpio[3], 4) & 1u, touch_rd(st.gpio[4], 0),
+-	    touch_rd(st.gpio[4], 4) & 1u);
++	    touch_rd(st.gpio[3], 0), touch_rd(st.gpio[3], 4) & 1u);
+ 	int rails = 1;
+ 	(void)PE_parse_boot_argn("sweetrpm", &rails, sizeof(rails));
+ 	if (rails) {
+ 		static const struct { unsigned ldo; uint32_t uv; } on[] = {
+-			{6, 1800000}, {17, 3300000}, {18, 1800000}, {19, 2850000}, {23, 1800000},
++			{14, 1800000}, {22, 3300000},
+ 		};
+ 		for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++) {
+ 			(void)sweet_rpm_ldoa(on[i].ldo, on[i].uv);
+ 		}
+ 		touch_wait(10);
+ 	}
+-	/*
+-	 * Candidate touch rails (RPM-managed, always-on in Linux): PM8994 SID 1
+-	 * LDOn at 0x4000 + 0x100 * (n - 1); +0x46 bit 7 enable, +0x40/+0x41 range/vset.
+-	 */
+-	static const unsigned ldos[] = {6, 17, 18, 19, 22, 23};
++	static const unsigned ldos[] = {14, 22};
+ 	for (unsigned i = 0; i < sizeof(ldos) / sizeof(ldos[0]); i++) {
+ 		uint16_t ppid = (uint16_t)(0x100u | (0x40u + ldos[i] - 1u));
+ 		uint8_t en = 0, rng = 0, vset = 0;
+@@ -553,19 +549,17 @@ touch_thread(void *arg, wait_result_t result)
+ 	if (!touch_clocks()) {
+ 		goto out;
+ 	}
+-	touch_gpio(4, 0, 0, 2, true, false);    /* I2C mux to the AP */
+-	touch_gpio(0, 3, 0, 8, false, false);   /* blsp_i2c3, no pull (board pull-ups) */
+-	touch_gpio(1, 3, 0, 8, false, false);
++	touch_gpio(0, 3, 0, 2, false, false);   /* blsp_i2c12, no pull (board pull-ups) */
++	touch_gpio(1, 3, 0, 2, false, false);
+ 	touch_gpio(3, 0, 3, 16, false, false);  /* attention: input, pull-up */
+-	/* DT: reset-active-ms 1, reset-delay-ms 20; give the firmware more time to boot. */
++	/* Reset active low 10 ms, then release and wait 200 ms for mXT boot. */
+ 	touch_gpio(2, 0, 3, 16, true, false);
+-	touch_wait(2);
++	touch_wait(10);
+ 	touch_gpio(2, 0, 3, 16, true, true);
+-	touch_wait(150);
+-	printf("SWEET TOUCH: after reset: sda=%u scl=%u attn=%u mux=%#x/%u\n",
+-	    touch_rd(st.gpio[0], 4) & 1u, touch_rd(st.gpio[1], 4) & 1u, touch_rd(st.gpio[3], 4) & 1u,
+-	    touch_rd(st.gpio[4], 0), touch_rd(st.gpio[4], 4) & 1u);
+-	if (!qup_init() || !rmi_init()) {
++	touch_wait(200);
++	printf("SWEET TOUCH: after reset: sda=%u scl=%u attn=%u\n",
++	    touch_rd(st.gpio[0], 4) & 1u, touch_rd(st.gpio[1], 4) & 1u, touch_rd(st.gpio[3], 4) & 1u);
++	if (!qup_init() || !mxt_init()) {
+ 		goto out;
+ 	}
+ 	uint32_t hz = 60;
+@@ -596,6 +590,7 @@ touch_thread(void *arg, wait_result_t result)
+ 					    err, st.last_status, st.last_err);
+ 				}
+ 				if (errors == 10) {
++					st.cur_mask = 0;
+ 					touch_report(0, st.x, st.y);   /* release after persistent bad reads */
+ 				}
+ 				(void)qup_init();
