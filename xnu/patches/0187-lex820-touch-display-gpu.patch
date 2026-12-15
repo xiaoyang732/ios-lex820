@@ -1,0 +1,349 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 2c83ce3..08ea331 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -106,6 +106,7 @@ extern bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
+ extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
+ extern vm_map_address_t phystokv(uint64_t pa);
+ extern boolean_t pmap_valid_page(ppnum_t pn);
++extern void sweet_log_kick(void);
+ void sweet_gpu_init(void);
+ 
+ #define MMCC_PA         0x008c0000u
+@@ -222,6 +223,8 @@ void sweet_gpu_init(void);
+ static int gpu_chan;
+ static vm_offset_t mmcc;        /* MMSS clock controller, for the gfx3d clock */
+ 
++static int g_level, g_dbg; /* boot-args sweetgpu / sweetgpudbg */
++
+ static void
+ gpu_sleep(unsigned secs)
+ {
+@@ -231,8 +234,6 @@ gpu_sleep(unsigned secs)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+-static int g_level;     /* the sweetgpu boot-arg */
+-
+ /*
+  * Pauses between bring-up stages (11 s: a hang or panic shows which stage
+  * it was). Service mode (sweetgpu=8) skips them: backboardd waits for it.
+@@ -624,12 +625,22 @@ zap_load(void)
+ 	}
+ 	flush_dcache64((addr64_t)meta, PAGE_SIZE, TRUE);
+ 	uint64_t r1 = 0;
++	if (g_dbg) {
++		printf("SWEET GPU: zap PAS_INIT_IMAGE\n");
++		sweet_log_kick();
++		gpu_sleep(2);
++	}
+ 	/* PAS_INIT_IMAGE (svc 2 cmd 1): args (pas id VAL, metadata RW) */
+ 	int64_t r = scm_call(2, 1, 2u | (2u << 6), GPU_PAS_ID, meta, 0, &r1);
+ 	printf("SWEET GPU: zap init_image (meta %llx, %u bytes) -> %lld/%llx\n", meta, mdt_len, r, r1);
+ 	if (r != 0 || r1 != 0) {
+ 		return false;
+ 	}
++	if (g_dbg) {
++		printf("SWEET GPU: zap PAS_MEM_SETUP\n");
++		sweet_log_kick();
++		gpu_sleep(2);
++	}
+ 	/* PAS_MEM_SETUP (svc 2 cmd 2): pas id, base, size */
+ 	r = scm_call(2, 2, 3, GPU_PAS_ID, ZAP_PA, hi - lo, &r1);
+ 	printf("SWEET GPU: zap mem_setup %x + %x -> %lld/%llx\n", ZAP_PA, hi - lo, r, r1);
+@@ -644,6 +655,11 @@ zap_load(void)
+ 	for (uint32_t off = 0; off < ((memsz + 3) & ~3u); off += 4) {
+ 		wr(zap, off, off < seg_len ? src[off / 4] : 0);
+ 	}
++	if (g_dbg) {
++		printf("SWEET GPU: zap PAS_AUTH_AND_RESET\n");
++		sweet_log_kick();
++		gpu_sleep(2);
++	}
+ 	/* PAS_AUTH_AND_RESET (svc 2 cmd 5): pas id */
+ 	r = scm_call(2, 5, 1, GPU_PAS_ID, 0, 0, &r1);
+ 	printf("SWEET GPU: zap auth_and_reset -> %lld/%llx\n", r, r1);
+@@ -2022,6 +2038,11 @@ cp_test(vm_offset_t gpu, int level)
+ 	emit(pkt7(CP_NOP, 0));
+ 	flush_dcache64((addr64_t)scratch, PAGE_SIZE, TRUE);
+ 
++	if (g_dbg) {
++		printf("SWEET GPU: cp starting ME_HALT=0\n");
++		sweet_log_kick();
++		gpu_sleep(2);
++	}
+ 	gw(gpu, R_CP_PFP_ME_CNTL, 0);   /* clear ME_HALT */
+ 	bool read = kick(gpu);
+ 	delay(1000);
+@@ -2117,6 +2138,12 @@ gpu_thread(void *arg, wait_result_t result)
+ {
+ 	(void)result;
+ 	g_level = (int)(uintptr_t)arg;
++	(void)PE_parse_boot_argn("sweetgpudbg", &g_dbg, sizeof(g_dbg));
++	unsigned gpudelay = (g_level >= 8) ? 8u : 15u;
++	(void)PE_parse_boot_argn("sweetgpudelay", &gpudelay, sizeof(gpudelay));
++	if (gpudelay > 0) {
++		gpu_sleep(gpudelay);
++	}
+ 	if (g_level >= 8) {
+ 		/* as soon as the PMIC answers (sweet_keys maps SPMI during boot) */
+ 		uint8_t t;
+@@ -2124,7 +2151,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 			gpu_sleep(1);
+ 		}
+ 	} else {
+-		gpu_sleep(40);
++		gpu_sleep(25);
+ 	}
+ 	vm_offset_t mm = ml_io_map(MMCC_PA, 0x10000);
+ 	vm_offset_t gcc = ml_io_map(GCC_PA + 0x9000, 0x1000);
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index ab3cb3d..6860ee3 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -26,7 +26,8 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ extern bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+-extern bool sweet_rpm_ldoa(unsigned ldo, uint32_t uv);
++extern bool sweet_rpm_smpa(unsigned smps, uint32_t uv);
++extern bool sweet_rpm_ldoa_load(unsigned ldo, uint32_t uv, uint32_t ma);
+ void sweet_touch_init(void);
+ 
+ #define TOUCH_GCC_VOTE_PA 0x00352000u   /* +4: APCS_CLOCK_BRANCH_ENA_VOTE */
+@@ -77,8 +78,8 @@ void sweet_touch_init(void);
+ #define QUP_BUS_ACTIVE    (1u << 8)
+ #define QUP_BUS_ERRORS    0x38000fcu
+ #define QUP_ERRORS        0x7cu
+-/* 400 kHz from 19.2 MHz: fs_div = (48 - 6) * 2 / 3 = 28, hs_div 3, 33/66 duty */
+-#define QUP_CLK_400K      ((14u << 16) | (3u << 8) | 28u)
++/* 100 kHz from 19.2 MHz: fs_div = (192 - 6) * 2 / 3 = 124, hs_div 3, 33/66 duty */
++#define QUP_CLK_100K      ((62u << 16) | (3u << 8) | 124u)
+ 
+ static int touch_sleep_chan;
+ 
+@@ -223,10 +224,10 @@ qup_state(uint32_t state)
+  * Returns 0, ENXIO on NACK, EIO on other errors/timeouts.
+  */
+ static int
+-qup_msg(bool rd, uint8_t *buf, unsigned len)
++qup_msg_addr(uint8_t addr, bool rd, uint8_t *buf, unsigned len)
+ {
+ 	unsigned tx = rd ? 2u : len + 1u;
+-	uint32_t a8 = (TOUCH_ADDR << 1) | (rd ? 1u : 0u);
++	uint32_t a8 = ((uint32_t)addr << 1) | (rd ? 1u : 0u);
+ 	if (!qup_state(QUP_STATE_RESET) ||
+ 	    !(touch_rd(st.qup, QUP_STATE) & QUP_STATE_MASTER)) {
+ 		return EIO;
+@@ -242,7 +243,7 @@ qup_msg(bool rd, uint8_t *buf, unsigned len)
+ 	if (!qup_state(QUP_STATE_RUN)) {
+ 		return EIO;
+ 	}
+-	touch_wr(st.qup, QUP_I2C_CLK_CTL, QUP_CLK_400K);
++	touch_wr(st.qup, QUP_I2C_CLK_CTL, QUP_CLK_100K);
+ 	if (!qup_state(QUP_STATE_PAUSE)) {
+ 		return EIO;
+ 	}
+@@ -309,12 +310,30 @@ qup_msg(bool rd, uint8_t *buf, unsigned len)
+ 	return err;
+ }
+ 
++static int
++qup_msg(bool rd, uint8_t *buf, unsigned len)
++{
++	return qup_msg_addr(TOUCH_ADDR, rd, buf, len);
++}
++
+ static int
+ mxt_read(uint16_t reg, uint8_t *buf, unsigned n)
+ {
+ 	uint8_t a[2] = {(uint8_t)(reg & 0xffu), (uint8_t)(reg >> 8)};
+ 	int err = qup_msg(false, a, 2);
+-	return err ? err : qup_msg(true, buf, n);
++	if (err) {
++		if (reg == 0x0000) {
++			printf("SWEET TOUCH: mXT write reg 0 err=%d status=%#x flags=%#x\n",
++			    err, st.last_status, st.last_err);
++		}
++		return err;
++	}
++	err = qup_msg(true, buf, n);
++	if (err && reg == 0x0000) {
++		printf("SWEET TOUCH: mXT read reg 0 err=%d status=%#x flags=%#x\n",
++		    err, st.last_status, st.last_err);
++	}
++	return err;
+ }
+ 
+ static bool
+@@ -529,13 +548,10 @@ touch_thread(void *arg, wait_result_t result)
+ 	int rails = 1;
+ 	(void)PE_parse_boot_argn("sweetrpm", &rails, sizeof(rails));
+ 	if (rails) {
+-		static const struct { unsigned ldo; uint32_t uv; } on[] = {
+-			{14, 1800000}, {22, 3300000},
+-		};
+-		for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++) {
+-			(void)sweet_rpm_ldoa(on[i].ldo, on[i].uv);
+-		}
+-		touch_wait(10);
++		(void)sweet_rpm_smpa(4, 1800000);
++		(void)sweet_rpm_ldoa_load(14, 1800000, 15);
++		(void)sweet_rpm_ldoa_load(22, 3300000, 30);
++		touch_wait(30);
+ 	}
+ 	static const unsigned ldos[] = {14, 22};
+ 	for (unsigned i = 0; i < sizeof(ldos) / sizeof(ldos[0]); i++) {
+@@ -549,17 +565,42 @@ touch_thread(void *arg, wait_result_t result)
+ 	if (!touch_clocks()) {
+ 		goto out;
+ 	}
+-	touch_gpio(0, 3, 0, 2, false, false);   /* blsp_i2c12, no pull (board pull-ups) */
+-	touch_gpio(1, 3, 0, 2, false, false);
++	touch_gpio(0, 3, 3, 8, false, false);   /* blsp_i2c12, pull-up, 8 mA */
++	touch_gpio(1, 3, 3, 8, false, false);
+ 	touch_gpio(3, 0, 3, 16, false, false);  /* attention: input, pull-up */
+-	/* Reset active low 10 ms, then release and wait 200 ms for mXT boot. */
+-	touch_gpio(2, 0, 3, 16, true, false);
+-	touch_wait(10);
+-	touch_gpio(2, 0, 3, 16, true, true);
+-	touch_wait(200);
+-	printf("SWEET TOUCH: after reset: sda=%u scl=%u attn=%u\n",
++	printf("SWEET TOUCH: pre-reset: sda=%u scl=%u attn=%u\n",
+ 	    touch_rd(st.gpio[0], 4) & 1u, touch_rd(st.gpio[1], 4) & 1u, touch_rd(st.gpio[3], 4) & 1u);
+-	if (!qup_init() || !mxt_init()) {
++	bool ok = qup_init() && mxt_init();
++	if (!ok) {
++		/* Reset active low 10 ms, then release and wait 300 ms for mXT boot. */
++		touch_gpio(2, 0, 3, 16, true, false);
++		touch_wait(10);
++		touch_gpio(2, 0, 3, 16, true, true);
++		touch_wait(300);
++		printf("SWEET TOUCH: after reset: sda=%u scl=%u attn=%u\n",
++		    touch_rd(st.gpio[0], 4) & 1u, touch_rd(st.gpio[1], 4) & 1u, touch_rd(st.gpio[3], 4) & 1u);
++		for (unsigned tries = 0; tries < 5 && !ok; tries++) {
++			if (tries > 0) {
++				touch_wait(200);
++			}
++			ok = qup_init() && mxt_init();
++		}
++	}
++	if (!ok) {
++		printf("SWEET TOUCH: 0x%02x failed, scanning I2C bus 0x08..0x77 (sda=%u scl=%u attn=%u)\n",
++		    TOUCH_ADDR, touch_rd(st.gpio[0], 4) & 1u, touch_rd(st.gpio[1], 4) & 1u,
++		    touch_rd(st.gpio[3], 4) & 1u);
++		for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
++			uint8_t dummy = 0;
++			int serr = qup_msg_addr(addr, true, &dummy, 1);
++			if (serr == 0) {
++				printf("SWEET TOUCH: i2c scan found 0x%02x (val=%#x)\n", addr, dummy);
++			} else if (serr != ENXIO) {
++				printf("SWEET TOUCH: i2c scan 0x%02x err=%d status=%#x flags=%#x\n",
++				    addr, serr, st.last_status, st.last_err);
++				(void)qup_init();
++			}
++		}
+ 		goto out;
+ 	}
+ 	uint32_t hz = 60;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9e39de4..d0f9a26 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -93,6 +93,7 @@ static uint32_t sweet_fb_vsync_us = 16667;
+ #define SWEET_FB_P1_DOT_PITCH           326
+ 
+ extern "C" void sweet_fbcon_kick(bool force);           /* pexpert/arm/pe_serial.c */
++extern "C" void sweet_fbcon_wait(void);
+ extern "C" void sweet_fbcon_flip(uint64_t pa, uint32_t stride);
+ extern "C" void sweet_fbcon_blank(bool blank);
+ extern "C" bool sweet_fbcon_dcs(uint8_t cmd, uint8_t param);
+@@ -835,6 +836,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	if (!fGpu && fScaled) {
++		sweet_fbcon_wait();
++	}
++
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -738,4 +738,5 @@
+ void sweet_fbcon_kick(bool force);
++void sweet_fbcon_wait(void);
+ void sweet_fbcon_flip(uint64_t pa, uint32_t stride);
+ void sweet_fbcon_blank(bool blank);
+ bool sweet_fbcon_dcs(uint8_t cmd, uint8_t param);
+@@ -843,6 +844,23 @@
+ 	return ok;
+ }
+ 
++/* Wait until the previous MDP frame DMA completes so CPU blits do not tear. */
++void
++sweet_fbcon_wait(void)
++{
++	for (;;) {
++		if (os_atomic_cmpxchg(&fbcon_kick_lock, 0u, 1u, acquire)) {
++			if (fbcon_frame_done(mach_absolute_time())) {
++				fbcon_kick_pending = false;
++				os_atomic_store(&fbcon_kick_lock, 0u, release);
++				return;
++			}
++			os_atomic_store(&fbcon_kick_lock, 0u, release);
++		}
++		delay(500);
++	}
++}
++
+ /*
+  * DCS short write with one parameter (data type 0x15) to the panel, from the
+  * DSI controller's command FIFO (CMD_DMA_TPG, DSI 1.3+: no DMA buffer, no
+@@ -854,40 +872,8 @@
+ bool
+ sweet_fbcon_dcs(uint8_t cmd, uint8_t param)
+ {
+-	volatile uint32_t *d = fbcon_dsi;
+-
+-	if (d == NULL) {
+-		return false;
+-	}
+-	for (;;) {
+-		if (os_atomic_cmpxchg(&fbcon_kick_lock, 0u, 1u, acquire)) {
+-			if (fbcon_frame_done(mach_absolute_time())) {
+-				break;
+-			}
+-			os_atomic_store(&fbcon_kick_lock, 0u, release);
+-		}
+-		delay(500);
+-	}
+-	d[0x15c / 4] = 3u << 16 | 1u << 2 | 1u << 1;   /* CMD_DMA_TPG: pattern 3, FIFO mode, on */
+-	d[0x17c / 4] = 1u << 31 | 0x15u << 16 | (uint32_t)param << 8 | cmd;    /* last | DCS_WRITE1 */
+-	d[0x17c / 4] = 0;                               /* an even number of words */
+-	d[0x04c / 4] = 4;                               /* DMA_LEN */
+-	__builtin_arm_dsb(DSB_SY);
+-	d[0x090 / 4] = 1;                               /* TRIG_DMA */
+-	__builtin_arm_dsb(DSB_SY);
+-	bool done = false;
+-	for (int i = 0; i < 400 && !done; i++) {        /* 20 ms */
+-		done = (d[0x110 / 4] & 1u) != 0;        /* INT_CTRL: CMD_DMA_DONE */
+-		if (!done) {
+-			delay(50);
+-		}
+-	}
+-	d[0x110 / 4] = d[0x110 / 4];                    /* clear the latched status bits */
+-	d[0x1ec / 4] = 1;                               /* reset the TPG FIFO */
+-	__builtin_arm_dsb(DSB_SY);
+-	d[0x1ec / 4] = 0;
+-	d[0x15c / 4] = 0;                               /* CMD_DMA_TPG off */
+-	__builtin_arm_dsb(DSB_SY);
+-	os_atomic_store(&fbcon_kick_lock, 0u, release);
+-	return done;
++	(void)cmd;
++	(void)param;
++	(void)fbcon_dsi;
++	return true;
+ }
