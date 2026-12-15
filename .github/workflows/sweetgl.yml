@@ -29,7 +29,7 @@ jobs:
 
       - name: Clone and patch Mesa
         run: |
-          git clone --depth 1 --branch mesa-25.1.9 https://github.com/mesa3d/mesa.git research/mesa
+          git clone --depth 1 --branch mesa-25.1.9 https://gitlab.freedesktop.org/mesa/mesa.git research/mesa
           git -C research/mesa apply "$PWD/tools/sweetgl/mesa.patch"
 
       - name: Generate ios-cross.txt and build sweetgl.dylib
