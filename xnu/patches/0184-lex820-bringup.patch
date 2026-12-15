@@ -1,0 +1,55 @@
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -39,8 +39,8 @@
+ /*
+  * Early boot log (osfmk/arm64/sweet_early.c): the Pixel 1 ramoops console
+  * zone and the 32MB block start.s / arm_vm_init map around it.
+  */
+-#define SWEET_EARLY_LOG_BLOCK     0x82000000
+-#define SWEET_EARLY_LOG_PRZ       0x83540000
++#define SWEET_EARLY_LOG_BLOCK     0x90000000
++#define SWEET_EARLY_LOG_PRZ       0x91590000
+ 
+ #define HAS_GIC_V3                1
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -10,7 +10,7 @@
+ /* persistent_ram_buffer: "DBGC", start, size, then the text (no ECC) */
+ #define PRZ_OFF         (SWEET_EARLY_LOG_PRZ - SWEET_EARLY_LOG_BLOCK)
+ #define PRZ_SIG         0x43474244u
+-#define PRZ_DATA_MAX    (0x80000u - 12u)
++#define PRZ_DATA_MAX    (0x40000u - 12u)
+ 
+ static volatile uint8_t *early_base = (volatile uint8_t *)(uintptr_t)SWEET_EARLY_LOG_BLOCK;
+ #define PRZ_W(off) (*(volatile uint32_t *)(early_base + PRZ_OFF + (off)))
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -198,8 +198,8 @@
+  * Boot-arg sweetfb_gpu=0 keeps the CPU copy.
+  */
+-#define SWEET_FB_GPU_PA0        0xc0800000ull
+-#define SWEET_FB_GPU_PA1        0xc1000000ull
+-#define SWEET_FB_GPU_SLOT       0x00800000ull
++#define SWEET_FB_GPU_PA0        0xc0000000ull
++#define SWEET_FB_GPU_PA1        0xc1000000ull
++#define SWEET_FB_GPU_SLOT       0x01000000ull
+ 
+ bool
+ AppleCLCD::gpuStart(void)
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -355,8 +355,8 @@
+  * app-switcher gesture.
+  */
+ #define SWEET_TOUCH_EDGE_PX 48
+-#define SWEET_TOUCH_PANEL_W 1080
+-#define SWEET_TOUCH_PANEL_H 1920
++#define SWEET_TOUCH_PANEL_W 1440
++#define SWEET_TOUCH_PANEL_H 2560
+ class SweetHIDTouch : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDTouch);
+ public:
