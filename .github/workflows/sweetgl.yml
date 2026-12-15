@@ -12,6 +12,8 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -29,7 +31,7 @@ jobs:
 
       - name: Clone and patch Mesa
         run: |
-          git clone --depth 1 --branch mesa-25.1.9 https://gitlab.freedesktop.org/mesa/mesa.git research/mesa
+          git clone --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git research/mesa
           git -C research/mesa apply "$PWD/tools/sweetgl/mesa.patch"
 
       - name: Generate ios-cross.txt and build sweetgl.dylib
@@ -62,6 +64,17 @@ jobs:
           CROSS="$PWD/research/ios-cross.txt" sh tools/sweetgl/mesa-setup.sh
           sh tools/sweetgl/build.sh
           ls -lh tools/sweetgl/out/sweetgl*.dylib
+
+      - name: Publish sweetgl-v1 release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view sweetgl-v1 >/dev/null 2>&1; then
+            gh release upload sweetgl-v1 tools/sweetgl/out/sweetgl-unpadded.dylib --clobber
+          else
+            gh release create sweetgl-v1 tools/sweetgl/out/sweetgl-unpadded.dylib \
+              --title "sweetgl-v1" --notes "Open-source Mesa freedreno sweetgl.dylib (unpadded)"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
