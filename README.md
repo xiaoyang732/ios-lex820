@@ -1,124 +1,135 @@
-# ios-sailfish
+# ios-lex820
 
-**Apple's iOS 16.7.16 running on a Google Pixel 1 (`sailfish`, Snapdragon 821), with GPU-accelerated graphics.**
+[English](#english) | [中文说明](#中文说明)
 
-This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generation) to the first Google Pixel and runs the **unmodified iOS 16.7.16 (20H392) userland of the iPhone 8** on it: launchd, the system daemons, backboardd, SpringBoard and the stock apps. It is a fork of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet), which brought the same kernel up on a Redmi Note 10 Pro; that history is kept, and the Pixel work starts at the commit "tools: granule-probe, 16K page check for other phones".
+---
 
-> Experimental, not a usable phone OS. Many things are missing or stubbed (see below) and Apple's security model is mostly switched off. It installs into the `userdata` partition and so **erases Android's user data**.
+## English
 
-## Status (2026-10-22)
+**Apple's iOS 16.7.16 (`20H392`) running on a LeEco Le Max 2 (`LEX820` / `le_x2`, Snapdragon 820 / MSM8996), with Adreno 530 GPU acceleration, Wi-Fi, touchscreen, and bottom capacitive navigation keys.**
 
-- Boots from `fastboot boot` to the lock screen in **about 20 seconds**.
-- **GPU acceleration on the Adreno 530**: CoreAnimation's own OpenGL ES renderer runs on Mesa's freedreno driver, through our own kernel GPU driver.
-- Display updates **up to 60 Hz**. The GPU scales each frame onto the panel and the display flips between two buffers, so there is no tearing and no CPU copy. The UI runs at roughly 20–40 frames/s depending on the screen: CoreAnimation's CPU work in backboardd (and the app's main thread) is now the limit, not the GPU.
-- Lock screen, home screen, App Library, Control Center, notification center, Settings, the stock iOS 16 wallpaper with its layered artwork, and **all stock Apple apps** (Weather, Calendar, Clock, Mail, Notes, Maps, Music, Calculator, Files, ...).
-- Touchscreen, power / volume buttons, **real battery percentage and charging**.
-- **Brightness control and display sleep**: the Control Center / Settings slider, and the screen fades out on lock and back in on wake.
-- **Wi-Fi**: the Settings Wi-Fi page lists networks, joins WPA2 networks with a password, forgets and rejoins; iOS gets its address by DHCP and Safari loads pages.
+This repository is a device port based on **[joranv1/ios-sailfish](https://github.com/joranv1/ios-sailfish)** (which ported `xnu-8796` and the iPhone 8 `D20AP` / `iPhone10,1` userland to Google Pixel 1), itself a fork of **[dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet)**. Upstream git history and patches `0001`–`0183` are preserved intact; the Le Max 2 (`LEX820`) hardware port and Xcode 16 / cloud build support live in `xnu/patches/0184`–`0190` and `.github/workflows/`.
 
-## What works
+> **Experimental research project — NOT a daily-driver OS.**
+> - Installing the iOS root filesystem into `userdata` **erases Android user data**. Bootloaders, `boot`, `aboot`, `modem`, `persist`, and `recovery` are never flashed (`fastboot boot` only).
+> - Security features (`AMFI`, `Sandbox`, `SEP`, Data Protection) are disabled or stubbed. **Do not enter personal accounts or sensitive data.**
+> - **No Apple iOS IPSW/root files and no Qualcomm/LeEco proprietary firmware blobs are distributed in this repository.** You must extract firmware from your own phone and build/supply the iOS root from Apple's IPSW.
 
-| Area | State |
+### Status & What Works
+
+| Area | State on LeEco Le Max 2 (`LEX820`) |
 | --- | --- |
-| Boot | Stock Pixel bootloader → `fastboot boot` of our shim → XNU. Nothing is flashed to boot partitions |
-| CPU | All 4 Kryo cores via PSCI (1228 / 1363 MHz; optional `sweetboost=1824 sweetboostpwr=1478` or turbo to 1594 / 2150 MHz with `sweetturbo=1`, both run hot), 16K pages, GICv3 with device interrupts, timers |
-| Memory | 2 GB (the upper DDR bank), DDR clocked to 1804 MHz through the RPM |
-| Storage | Own UFS host driver; the iOS root is a journaled HFS+ volume in `userdata`, read/write |
-| iOS userland | Real iPhone 8 16.7.16 root filesystem, cryptexes and shared cache (the userland is ARMv8.0-clean, so it runs on Kryo) |
-| GPU | Adreno 530 at 600 MHz: power, clocks, SMMU, CP microcode, zap shader via TrustZone; buffer objects and command submission for user space. Mesa (freedreno, GLES 3.1) runs inside backboardd as `sweetgl.dylib`, behind an EAGL shim that CoreAnimation's GL renderer uses as if it were Apple's |
-| Display | Command-mode Samsung panel through the MDP: iOS sees an iPhone 8 panel (750×1334 @2x), scaled (bilinear, on the GPU) to 1080×1920; double-buffered, up to 60 Hz |
-| Brightness / sleep | iOS's CoreBrightness drives a kernel `AppleARMBacklight`, which sends the panel's DCS brightness command (0x51) through the DSI command FIFO between frames; display sleep blanks the layer mixer (black = pixels off on the AMOLED panel) |
-| Touch | Synaptics RMI4 over I²C (BLSP QUP), rails switched on through the RPM, interrupt-driven, delivered as HID digitizer events |
-| Wi-Fi | QCA6174 over PCIe: own driver for firmware download (BMI), copy engines, HTC/WMI/HTT, scan, WPA2-PSK (CCMP) with our own 4-way and group-key handshake, rejoin after the AP drops us, interrupt-driven data path. To iOS it is an Apple80211 interface (`en0`), so wifid, configd and the Settings page drive it as on an iPhone |
-| Buttons | Power, volume up, volume down = **Home** (PMIC/TLMM), as HID keys |
-| Battery | Fuel gauge readout and charging at 1.5 A (PMI8994) |
-| Device identity | iPhone 8 (`iPhone10,1` / `D20AP`), Home-button UI |
-| Activation | mobileactivationd's own "Hactivation" path, chosen through device-tree security status. No Apple servers involved |
+| Boot | Unlocked stock bootloader → `fastboot boot` (non-destructive, ~20 s to Lock Screen) |
+| CPU | All 4 Kryo cores via PSCI, 16K pages, GICv3, timers. Recommended clocks: `1478 / 1824 MHz` via `sweetboost=1824 sweetboostpwr=1478` (or `1593 / 2150 MHz` via `sweetturbo=1`, runs hot without thermal throttling) |
+| Memory | 2 GB upper DDR bank, LPDDR4 clocked to `1804 MHz` through RPM (`sweetddr=1804`) |
+| Storage | Custom UFS host driver; journaled HFS+ iPhone 8 iOS 16.7.16 root on `userdata`, read/write |
+| iOS Userland | Unmodified iPhone 8 (`iPhone10,1` / `D20AP`) 16.7.16 userland, SpringBoard, Settings, stock Apple apps, PNG-converted wallpapers |
+| GPU | Adreno 530 @ `600 MHz` + Mesa freedreno `sweetgl.dylib` EAGL shim (`sweetgpu=8 sweetgpuclk=600`), ~20–31 fps UI; TrustZone XPU `R_SECVID_TRUST_CNTL` reset quirk bypassed |
+| Display | Sharp 2K (`1440×2560`) dual-DSI `dsi_video_mode` panel, flicker-free GPU double-buffered `CTL0_FLUSH` flips scaling the `750×1334` iPhone 8 framebuffer |
+| Touch | Atmel maXTouch T100 at I²C `0x4a` (BLSP2 QUP6, GPIO 125 interrupt, PM8994 L14 1.8 V / L22 3.3 V) |
+| Capacitive Keys | Bottom 3 capacitive buttons via Atmel `T15`: **Center** = iOS Home, **Left** = double-Home (App Switcher), **Right** = left-edge swipe-right gesture (iOS Back) |
+| Side Buttons | Power, Volume Up, Volume Down restored to real Volume Down (`sweetvoldnhome=1` restores old Volume Down = Home fallback) |
+| Battery | PMI8994 fuel gauge readout and charging |
+| Wi-Fi | QCA6174 over PCIe with `LEX820` `PM8994 L18` (`2.7 V`) antenna switch rail enabled: scan (`en0`), WPA2-PSK (CCMP) join, DHCP, Safari internet |
 
-## What does not work (yet)
+### What Does Not Work (Yet)
 
-- **No Bluetooth, cellular, audio, camera, sensors, GPS, Touch ID or SEP.**
-- **Wi-Fi is WPA2-PSK only** (no WPA3, enterprise or open networks yet); 5 GHz is scanned passively, and turning Wi-Fi off does not power the chip down.
-- **No hardware video decoder:** HEIC images and video do not decode. The stock wallpapers' HEIC layers are converted to PNG when the root is built (`tools/wallpaper-heic2png.sh`).
-- **No Metal.** CoreAnimation falls back to its OpenGL ES renderer, which is what runs on the GPU. Apps that need Metal do not work.
-- **No thermal management:** keep turbo off for normal use.
-- **Security is off:** permissive code signing (AMFI) and sandbox policies, a stub AppleKeyStore, no data protection. Do not put anything personal on it.
+- **LCD backlight brightness control & display sleep** (`sweet_fbcon_dcs` is stubbed for this video-mode LCD panel).
+- **No Bluetooth, cellular/modem, audio, camera, sensors, GPS, Touch ID, or SEP.**
+- **Wi-Fi supports WPA2-PSK (CCMP) only** (no WPA3, Enterprise 802.1X, or open/captive portals yet).
+- **No Metal and no hardware video / HEIC decoding** (CoreAnimation runs its OpenGL ES renderer on Mesa freedreno; wallpapers use PNG layers).
+- **No thermal throttling** (prefer `sweetboost=1824 sweetboostpwr=1478` over `sweetturbo=1` for sustained use).
+- **Security is disabled** (permissive AMFI/Sandbox, stub AppleKeyStore).
 
-## How it boots
+### LEX820-Specific Kernel Patches (`0184`–`0190`)
 
+- `xnu/patches/0184-lex820-bringup.patch`: Initial LeEco Le Max 2 (`LEX820`) board bringup on top of `ios-sailfish`.
+- `xnu/patches/0185-xcode16-iorpc-kernelcontent.patch`: Compatibility fixes for building `xnu-8796` with Xcode 16.
+- `xnu/patches/0186-lex820-touch-keys.patch`: Initial Atmel maXTouch T100 driver (`0x4a` on BLSP2 QUP6) and PM8994 side keys.
+- `xnu/patches/0187-lex820-touch-display-gpu.patch`: Fixed mXT `0x4a` I²C clock/reset/rails, CPU framebuffer flip tearing wait, and configurable `sweetgpudelay`.
+- `xnu/patches/0188-lex820-videomode-gpu-bisect.patch`: Fixed 2K video-mode blue screen flicker (`fbcon_video_mode`, `CTL0_FLUSH` only without `CTL0_START`) and isolated the Adreno 530 TrustZone XPU `R_SECVID_TRUST_CNTL` reset.
+- `xnu/patches/0189-lex820-wlan-tx-diag.patch`: Defaulted `g_notrustrd = 1` for `LEX820` Adreno 530 and added QCA6174 management TX/RX + `sailfishbdf=` diagnostics.
+- `xnu/patches/0190-lex820-wlan-l18-capkeys.patch`: Enabled `PM8994 L18` (`wlan-ant-switch-supply`, 2.7 V) fixing QCA6174 TX ACKs (`mgmt txc`), ported the 3 bottom capacitive buttons via Atmel `T15`, and restored physical Volume Down.
+
+### Cloud Build & Boot Overview
+
+- **Cloud Builds (no local Mac required)**:
+  - `.github/workflows/xnu.yml`: Builds `kernel.development.sweet` with `darwin-xnu-build` on `macos-15` whenever `xnu/patches/**` changes.
+  - `.github/workflows/sweetgl.yml`: Builds Mesa freedreno `sweetgl.dylib` for arm64 iOS.
+- **Required Proprietary Blobs (extracted from your own device, kept outside git)**:
+  - GPU: `pm4.bin`, `pfp.bin` (trimmed 4-byte header from `a530_pm4.fw` / `a530_pfp.fw`), `a530_zap.mdt`, `a530_zap.b02`.
+  - Wi-Fi: `otp30.bin`, `qwlan30.bin`, `bdwlan30.bin` (plus optional `bdwlan30.bXX`).
+- **Payload Packing & Boot**: Pack kernel + generated `lex820.adt` + blobs + cmdline via `tools/mkpayload.py`, prepend `shim/Image-wdt0`, wrap with stock `boot.img` header/DTB, and boot temporarily with `fastboot boot`.
+- **Recommended `boot-args` (538 / 608 bytes limit)**:
+
+```text
+debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress sweetusb=0 rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=5 sweetfb_noconsole=1 sweetsample=- sweetnull=backboardd cs_enforcement_disable=1 sweetprof=- sweetgpu=8 sweetgpudelay=0 sweetgpuclk=600 sweetddr=1804 sweetboost=1824 sweetboostpwr=1478 sweetdeny=Widget,AegirPoster,duetexpertd,suggestd,healthd sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/sweetgl.dylib sweettouch=1 sailfishwlan=1
 ```
-Pixel bootloader (aboot, unlocked)
-  -> fastboot boot pixel-boot.img             (temporary; nothing is flashed to boot)
-     -> shim: stops the watchdog, loads the payload appended to the kernel image
-        -> XNU Mach-O + generated Apple Device Tree (ADT) + boot-args + GPU firmware
-           -> XNU -> UFS driver -> HFS+ root in the userdata partition
-              -> dyld + shared cache -> launchd -> daemons -> backboardd (+ sweetgl.dylib) + SpringBoard
-```
 
-There is no serial console. The kernel log goes to a persistent 4 MiB ring at the end of `userdata` and to the RAM console (pstore) that survives a warm reset; both are read from TWRP (`tools/sweet-log-pull.sh`).
+### Upstream & Credits
 
-## How to do it yourself
+- **[joranv1/ios-sailfish](https://github.com/joranv1/ios-sailfish)** — Upstream Pixel 1 (`MSM8996`) iOS 16.7.16 + XNU + Adreno 530 + QCA6174 port that this repository is based on.
+- **[dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet)** — Original Qualcomm XNU + iOS bringup that `ios-sailfish` builds upon.
+- **[MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz)** — `IOAcceleratorES` and IOKit quiesce techniques.
+- **[Mesa / freedreno](https://mesa3d.org/)** — Open-source Adreno 530 OpenGL ES driver powering `sweetgl.dylib`.
+- **[Apple OSS XNU](https://github.com/apple-oss-distributions/xnu)** & **[blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build)** — Kernel source and cross-build tooling.
+- **[HackiOS (`oosexgang/hackios-xnu-kernel`)](https://github.com/oosexgang/hackios-xnu-kernel)** — `Apple80211` iOS 16 ioctl structure reference used by upstream `sailfish_wlan`.
 
-You need a Google Pixel 1 (`sailfish`) with an **unlocked bootloader**, a Mac with Xcode 15.4 and the KDK 13.5 (for the kernel build), and [TWRP for sailfish](https://dl.twrp.me/sailfish/) (booted temporarily, never flashed). **Everything on `userdata` is lost.** Bootloaders, recovery, modem and persist are never touched. Keep your partition backups and any device dumps out of git (`.gitignore` covers `backup/`, `research/`, `logs/`).
+---
 
-1. **Kernel:** `tools/xnu-build-local.sh xnu/out-local-NNNN` builds XNU with all patches in `xnu/patches/` (blacktop/darwin-xnu-build, Xcode 15.4 and KDK 13.5 unpacked in `research/`).
-2. **iOS root:** download the iPhone 8 IPSW `iPhone_4.7_P3_16.7.16_20H392` and build the image with `sudo tools/mkiosroot-mac.sh OS.dmg SYSTEMOS.dmg APPOS.dmg ios16-root.img`. Before flashing, attach it read-write on the Mac (`hdiutil attach -imagekey diskimage-class=CRawDiskImage ios16-root.img`) and add what the build script does not do yet:
-   - the GL library: build it with `tools/sweetgl/build.sh` and copy `tools/sweetgl/out/sweetgl.dylib` to `/usr/lib/sweetgl.dylib` (mode 755);
-   - the stock apps: move every app from `/private/var/staged_system_apps` into `/Applications` (iOS's own first-boot install of them fails on code signing here);
-   - the stock wallpapers: `tools/wallpaper-heic2png.sh MOUNTED_ROOT`.
+## 中文说明
 
-   Then detach it, convert it with `tools/img2simg.py` and flash it with `fastboot flash userdata`. The first boot takes a few minutes longer while iOS builds its caches.
-3. **Firmware:** the Adreno 530 microcode (`a530_pm4.fw`, `a530_pfp.fw`, without their 4-byte headers), the zap shader (`a530_zap.mdt` + `.b02`) and the QCA6174 Wi-Fi files (`otp30.bin`, `qwlan30.bin`, `bdwlan30.bin`, `.b80`, `.b82`) come from the phone's own vendor partition. They are not in this repository.
-4. **Boot image:** `tools/mkadt.py ADT --pixel1` (needs the iPhone 8 device tree `d20ap` from the IPSW), then
+**将苹果原版 iOS 16.7.16（`20H392`，iPhone 8 用户空间）运行在 乐视 Le Max 2（`LEX820` / `le_x2`，骁龙 820 / MSM8996）上，支持 Adreno 530 GPU 硬件加速、Wi-Fi、触控以及机身底部三大金刚键。**
 
-   ```sh
-   python3 tools/mkpayload.py KERNEL ADT payload --cmdline "$ARGS" \
-       --blob GPU-PM4=pm4.bin --blob GPU-PFP=pfp.bin \
-       --blob GPU-ZAP-MDT=a530_zap.mdt --blob GPU-ZAP-SEG=a530_zap.b02 \
-       --blob WLAN-OTP=otp30.bin --blob WLAN-FW=qwlan30.bin --blob WLAN-BDF=bdwlan30.bin \
-       --blob WLAN-BDF-80=bdwlan30.b80 --blob WLAN-BDF-82=bdwlan30.b82
-   WDT_SECS=0 shim/build-pixel.sh STOCK_BOOT.img payload     # -> shim/out/pixel-boot.img
-   fastboot boot shim/out/pixel-boot.img
-   ```
+本项目基于 Google Pixel 1 移植项目 **[joranv1/ios-sailfish](https://github.com/joranv1/ios-sailfish)**（其上游为 **[dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet)**）进行适配与扩展，完整保留了上游全部提交历史和 `0001`–`0183` 补丁，并在此基础上新增了乐 Max 2（`LEX820`）专属硬件补丁 `0184`–`0190` 与 GitHub Actions 无 Mac 云编译工作流。
 
-   with the boot-args in use:
+> **实验性研究项目，不可作为主力日常系统使用。**
+> - 将 iOS 根文件系统写入 `userdata` 分区会**清空原安卓用户数据**；不会刷写 `boot`、`aboot`、`modem`、`persist` 或 `recovery`（全程仅通过 `fastboot boot` 临时引导）。
+> - 安全机制（`AMFI`、`Sandbox`、`SEP`、数据保护）已关闭或占位，**切勿登录个人重要账号或存放敏感数据**。
+> - **本公开仓库不包含任何苹果 iOS 镜像（IPSW / rootfs）及高通/乐视闭源固件**，需由用户自行从官方包及设备原厂分区提取。
 
-   ```
-   debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress sweetusb=0 rd=ufsroot0 unentitled_ios_sim_launch=1
-   ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1
-   sweetfb_noconsole=1 sweetsample=- sweetnull=backboardd cs_enforcement_disable=1 sweetprof=-
-   sweetgpu=8 sweetgpuclk=600 sweetddr=1804 sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/sweetgl.dylib
-   sailfishwlan=1
-   ```
+### 当前功能支持情况
 
-   Boot-args are limited to 608 bytes; longer command lines are cut off silently. Join a network from Settings (or add `sailfishssid=` / `sailfishpsk=` to join at boot).
-
-5. **Logs:** boot TWRP (`fastboot boot twrp.img`), then `tools/sweet-log-pull.sh OUT.txt`.
-
-## Repository layout
-
-| Path | Contents |
+| 模块 | 乐视 Le Max 2 (`LEX820`) 当前状态 |
 | --- | --- |
-| `xnu/patches/` | Kernel patches, applied in order on top of xnu-8796 (`0079`+ are the Pixel port) |
-| `shim/` | The boot shim (`build-pixel.sh`, `pixel.c`, console, pstore) |
-| `tools/mkadt.py`, `tools/mkpayload.py` | Apple Device Tree generator and kernel payload packer |
-| `tools/sweetgl/` | `sweetgl.dylib`: Mesa freedreno + libdrm/msm emulation over the kernel GPU driver + the EAGL shim for CoreAnimation (Mesa itself is fetched and built by `mesa-setup.sh`) |
-| `tools/gpu-shaders/`, `tools/ir3asm/` | Hand-written Adreno compute shaders used by the kernel (frame scaling, self-tests) and their assembler |
-| `tools/mkiosroot*.sh`, `tools/sweet-root-tweaks.py` | iOS root image builder and the userland changes it needs |
+| 启动引导 | 原厂解锁 Bootloader → `fastboot boot` 临时引导，无损原引导分区，约 20 秒进锁屏 |
+| CPU | 4 核 Kryo 全开（16K 页表、GICv3、定时器）；推荐配置 `sweetboost=1824 sweetboostpwr=1478`（也可开 `sweetturbo=1` 到 `1593/2150 MHz`，但无温控降频会较热） |
+| 内存 | 2 GB 上半区内存，LPDDR4 通过 RPM 拉频至 `1804 MHz`（`sweetddr=1804`） |
+| 存储 | 自研 UFS 驱动，读写位于 `userdata` 分区的 HFS+ 日志型 iOS 16.7.16 根文件系统 |
+| iOS 用户态 | 原版 iPhone 8（`iPhone10,1` / `D20AP`）16.7.16 系统、桌面、设置与系统自带 App（壁纸 HEIC 已转 PNG） |
+| GPU 加速 | Adreno 530 @ `600 MHz` + Mesa freedreno `sweetgl.dylib`（`sweetgpu=8 sweetgpuclk=600`），UI 约 20–31 fps；已绕过乐视 `secureboot` 下 TrustZone XPU 读取复位问题 |
+| 屏幕显示 | 夏普 2K（`1440×2560`）双 DSI `dsi_video_mode` 面板；已彻底修复蓝色闪屏（`CTL0_FLUSH` 双缓冲翻转，无 `CTL0_START` 冲突），GPU 缩放输出 iPhone 8 `750×1334` 画面 |
+| 触摸屏 | Atmel maXTouch T100（I²C `0x4a`，BLSP2 QUP6，GPIO 125 中断驱动，PM8994 L14/L22 供电） |
+| 底部三大金刚键 | 复用 Atmel `T15` 按键阵列：**中键** = iOS Home 键，**左多任务键** = 自动快速双击 Home 打开后台切换，**右返回键** = 模拟屏左边缘右滑返回手势 |
+| 物理侧键 | 电源键、音量加、音量减（已恢复为真正的降低音量，如需旧映射可加 `sweetvoldnhome=1`） |
+| 电池与充电 | PMI8994 真实电量读取与充电 |
+| Wi-Fi | QCA6174 PCIe 驱动 + 补齐乐 Max 2 专属 `PM8994 L18`（2.7 V）天线开关供电：支持扫描（`en0`）、连接 WPA2-PSK (CCMP) 网络、DHCP 获取 IP 与 Safari 上网 |
 
-## Notable kernel pieces
+### 暂未支持的功能
 
-- `bsd/dev/sweet_gpu.c`, `iokit/Kernel/arm/SweetGPU.cpp`: Adreno 530 bring-up and a msm-style buffer/submit interface for user space.
-- `iokit/Kernel/arm/SweetSurface.cpp`, `SweetFramebuffer.cpp`: IOSurface and IOMobileFramebuffer (`AppleCLCD`) as backboardd expects them; GPU present into double-buffered panel memory.
-- `bsd/dev/sweet_rpm.c`: talks to the RPM like Linux (GLINK, smd-rpm) for regulators, clocks, DDR and the memory rail.
-- `bsd/dev/sailfish_wlan.c`, `iokit/Kernel/arm/SailfishWLAN.cpp`: the QCA6174 Wi-Fi driver and its Apple80211 / IONetworking face for wifid and configd (Apple's IONetworkingFamily is staged into the kernel by `xnu/patches/0175-stage-ionetworking.sh`).
-- `bsd/dev/sweet_ufs.c`, `sweet_keys.c`, `sweet_touch.c`, `sweet_perf.c`: storage, buttons, touch, CPU clocks.
+- **LCD 背光亮度调节与熄屏控制**（`sweet_fbcon_dcs` 暂为占位，乐 Max 2 为视频模式 LCD 屏，与 Pixel 1 的 AMOLED 方案不同）。
+- **无蓝牙、基带通话/移动网络、音频、相机、各类传感器、GPS、指纹识别及 SEP 安全协处理器。**
+- **Wi-Fi 仅支持 WPA2-PSK (CCMP)**（不支持 WPA3、802.1X 企业认证或开放网络）。
+- **不支持 Metal 与硬件视频 / HEIC 解码**（界面渲染使用 CoreAnimation 的 OpenGL ES 路径）。
+- **无温控限频机制**（建议日常测试使用 `sweetboost=1824 sweetboostpwr=1478` 以控制发热）。
+- **系统安全隔离已关闭**。
 
-## Credits
+### 乐 Max 2 专属内核补丁一览（`0184`–`0190`）
 
-- [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet): the original XNU-on-Qualcomm port this builds on.
-- [Mesa](https://mesa3d.org/) / freedreno: the open-source Adreno driver that renders iOS here.
-- [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz): the IOAcceleratorES and IOKit-quiesce findings behind the faster boot.
-- Apple's open-source XNU, and [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build) for building it.
+- `xnu/patches/0184-lex820-bringup.patch`：乐 Max 2（`LEX820`）基础适配。
+- `xnu/patches/0185-xcode16-iorpc-kernelcontent.patch`：Xcode 16 编译 `xnu-8796` 兼容修复。
+- `xnu/patches/0186-lex820-touch-keys.patch`：Atmel maXTouch T100 触摸驱动（`0x4a` / BLSP2 QUP6）及 PM8994 侧键适配。
+- `xnu/patches/0187-lex820-touch-display-gpu.patch`：修复 mXT `0x4a` I²C 时序复位与供电、CPU 帧翻转防撕裂、支持 `sweetgpudelay` 参数。
+- `xnu/patches/0188-lex820-videomode-gpu-bisect.patch`：彻底修复 2K `dsi_video_mode` 蓝屏闪烁问题，并定位 Adreno 530 的 TrustZone XPU 读取复位根因。
+- `xnu/patches/0189-lex820-wlan-tx-diag.patch`：为 `LEX820` 默认开启 `g_notrustrd = 1` 解锁 GPU，并新增 QCA6174 管理帧收发及 `sailfishbdf=` 诊断能力。
+- `xnu/patches/0190-lex820-wlan-l18-capkeys.patch`：补齐 QCA6174 射频天线开关 `PM8994 L18` 供电打通 Wi-Fi 连接；通过 Atmel `T15` 完整移植底部三大金刚键并恢复物理音量减功能。
 
-iOS itself is Apple's and is not distributed here: you build the root from Apple's own IPSW.
+### 致谢与上游参考
+
+本项目核心内核与用户态框架均来自并参考以下开源项目：
+- **[joranv1/ios-sailfish](https://github.com/joranv1/ios-sailfish)**（Pixel 1 移植上游仓库）
+- **[dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet)**（高通平台 XNU + iOS 原生启蒙移植）
+- **[MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz)**
+- **[Mesa / freedreno](https://mesa3d.org/)**
+- **[Apple OSS XNU](https://github.com/apple-oss-distributions/xnu)** 与 **[blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build)**
+- **[HackiOS (`oosexgang/hackios-xnu-kernel`)](https://github.com/oosexgang/hackios-xnu-kernel)**
