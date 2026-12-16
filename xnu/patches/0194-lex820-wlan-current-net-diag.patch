@@ -1,17 +1,18 @@
 diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
-index 3472853..e2194ac 100644
+index 3472853..65c5ef3 100644
 --- a/bsd/dev/sailfish_wlan.c
 +++ b/bsd/dev/sailfish_wlan.c
-@@ -1502,6 +1502,8 @@ extern bool sailfish_wlan_iokit_attach(const uint8_t *mac);    /* iokit/Kernel/a
+@@ -1502,6 +1502,9 @@ extern bool sailfish_wlan_iokit_attach(const uint8_t *mac);    /* iokit/Kernel/a
  extern void sailfish_wlan_iokit_link(bool up);
  extern void sailfish_wlan_iokit_input(mbuf_t m);
  extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t len);  /* Apple80211 event for wifid */
 +extern void sailfish_wlan_iokit_stats(uint32_t *out_cb, uint32_t *in_cb);
 +void sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd, int ret);
++static lck_mtx_t *wl_ifq_lock, *wl_a80211_lock;
  #define A80211_EV_POWER_CHANGED 1
  #define A80211_EV_SSID_CHANGED  2
  #define A80211_EV_BSSID_CHANGED 3
-@@ -1509,6 +1511,51 @@ extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t
+@@ -1509,6 +1512,51 @@ extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t
  #define A80211_EV_ASSOC_DONE    9
  #define A80211_EV_SCAN_DONE     10
  
@@ -63,7 +64,7 @@ index 3472853..e2194ac 100644
  /* Native-wifi data frame (header, LLC/SNAP at o) -> Ethernet frame to the interface. */
  static void
  wl_if_input(const volatile uint8_t *p, uint32_t len, uint32_t o)
-@@ -1520,6 +1567,7 @@ wl_if_input(const volatile uint8_t *p, uint32_t len, uint32_t o)
+@@ -1520,6 +1568,7 @@ wl_if_input(const volatile uint8_t *p, uint32_t len, uint32_t o)
  		if (m) {
  			mbuf_freem(m);
  		}
@@ -71,7 +72,7 @@ index 3472853..e2194ac 100644
  		return;
  	}
  	uint8_t *e = mbuf_data(m);
-@@ -1529,8 +1577,10 @@ wl_if_input(const volatile uint8_t *p, uint32_t len, uint32_t o)
+@@ -1529,8 +1578,10 @@ wl_if_input(const volatile uint8_t *p, uint32_t len, uint32_t o)
  	e[12] = p[o + 6];
  	e[13] = p[o + 7];
  	memcpy(e + ETHER_HDR_LEN, (const void *)(p + o + 8), n);
@@ -82,7 +83,7 @@ index 3472853..e2194ac 100644
  	sailfish_wlan_iokit_input(m);
  }
  
-@@ -1545,12 +1595,39 @@ wl_rx_msdu(const volatile uint8_t *p, uint32_t len, uint32_t att)
+@@ -1545,12 +1596,39 @@ wl_rx_msdu(const volatile uint8_t *p, uint32_t len, uint32_t att)
  		printf("SAILFISH WLAN: rx msdu len %u att %#x fc %02x%02x\n", len, att, p[0], p[1]);
  	}
  	wl_htt_rx++;
@@ -123,7 +124,7 @@ index 3472853..e2194ac 100644
  			wl_if_input(p, len, o);
  			return;
  		}
-@@ -1563,6 +1640,16 @@ wl_rx_msdu(const volatile uint8_t *p, uint32_t len, uint32_t att)
+@@ -1563,6 +1641,16 @@ wl_rx_msdu(const volatile uint8_t *p, uint32_t len, uint32_t att)
  		}
  		return;
  	}
@@ -140,7 +141,7 @@ index 3472853..e2194ac 100644
  }
  
  /* Send an HTC frame (payload already at D_TX + 8 + CE slot) on eid through CE c. */
-@@ -2038,6 +2125,9 @@ static struct wl_net {
+@@ -2038,6 +2126,9 @@ static struct wl_net {
  	uint8_t ie[1024];
  } wl_nets[WL_NETS];
  static uint32_t wl_nnets, wl_scan_next;         /* entries; next one SCAN_RESULT returns */
@@ -150,7 +151,7 @@ index 3472853..e2194ac 100644
  static volatile bool wl_scan_req;               /* wifid asked for a scan (SCAN_REQ): wl_run does it */
  
  /* wifid's join / leave / power requests for the Wi-Fi thread (under wl_ifq_lock), and their state. */
-@@ -2069,6 +2159,36 @@ static bool
+@@ -2069,6 +2160,36 @@ static bool
  wl_scan(void)
  {
  	static bool ready;
@@ -187,7 +188,7 @@ index 3472853..e2194ac 100644
  	bool quiet = ready;                             /* rescans for wifid: only the summary line */
  	uint32_t *w0 = (uint32_t *)wl_htc_tx_payload(&ce3), *w = w0;
  	if (ready) {
-@@ -2222,7 +2342,7 @@ scan:
+@@ -2222,7 +2343,7 @@ scan:
  					}
  				}
  			} else if (wl_nnets < WL_NETS) {
@@ -196,7 +197,7 @@ index 3472853..e2194ac 100644
  				nseen++;
  				memcpy(net->bssid, bssid, 6);
  				net->ch = ch;
-@@ -2236,6 +2356,7 @@ scan:
+@@ -2236,6 +2357,7 @@ scan:
  				if (ssid_ie) {
  					memcpy(net->ssid, ssid_ie, ssid_len);
  				}
@@ -204,12 +205,11 @@ index 3472853..e2194ac 100644
  				if (!quiet) {
  					printf("SAILFISH WLAN: BSS %02x:%02x:%02x:%02x:%02x:%02x ch %u (rx %u) snr %u \"%s\"\n",
  					    bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5], ch, rx_ch, snr, ssid);
-@@ -2914,26 +3035,89 @@ wl_rekey(void)
+@@ -2914,26 +3036,88 @@ wl_rekey(void)
   * the Wi-Fi thread converts and sends them (wl_run).
   */
  #define WL_IFQ 64u
 -static lck_mtx_t *wl_ifq_lock;
-+static lck_mtx_t *wl_ifq_lock, *wl_a80211_lock;
  static mbuf_t wl_ifq[WL_IFQ];
  static uint32_t wl_ifq_head, wl_ifq_count;
 +static uint32_t wl_out_calls, wl_out_enqueued, wl_out_down, wl_out_full, wl_out_flushed, wl_out_highwater;
