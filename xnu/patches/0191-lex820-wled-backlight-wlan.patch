@@ -1,0 +1,113 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 28abf76..549ce34 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -384,13 +384,16 @@ wl_bringup(void)
+ 	 */
+ 	(void)sweet_rpm_ldoa_load(30, 1800000, 30);
+ 	/* LEX820 wlan-ant-switch-supply (DT qcom,cnss): PM8994 L18 2.7-2.9 V, HPM >= 10 mA. */
+-	bool l18_ok = sweet_rpm_ldoa_load(18, 2700000, 20);
+-	uint8_t l18_en = 0, l18_rng = 0, l18_vset = 0;
+-	(void)sweet_pmic_read(0x151u, 0x46, &l18_en);
++	bool l18_ok = sweet_rpm_ldoa_load(18, 2850000, 30);
++	uint8_t l18_sts = 0, l18_rng = 0, l18_vset = 0, l18_mode = 0, l18_en = 0, l18_pc = 0;
++	(void)sweet_pmic_read(0x151u, 0x08, &l18_sts);
+ 	(void)sweet_pmic_read(0x151u, 0x40, &l18_rng);
+ 	(void)sweet_pmic_read(0x151u, 0x41, &l18_vset);
+-	printf("SAILFISH WLAN: ant-switch L18 vote=%d en=%#x range=%#x vset=%#x\n",
+-	    l18_ok ? 1 : 0, l18_en, l18_rng, l18_vset);
++	(void)sweet_pmic_read(0x151u, 0x45, &l18_mode);
++	(void)sweet_pmic_read(0x151u, 0x46, &l18_en);
++	(void)sweet_pmic_read(0x151u, 0x47, &l18_pc);
++	printf("SAILFISH WLAN: ant-switch L18 vote=%d sts=%#x mode=%#x en=%#x pc=%#x rng=%#x vset=%#x\n",
++	    l18_ok ? 1 : 0, l18_sts, l18_mode, l18_en, l18_pc, l18_rng, l18_vset);
+ 	(void)sweet_rpm_cx_corner(7);           /* vreg-cx: PCIe logic (Linux: 4..7) */
+ 	/* With Linux's loads (pci-msm vreg-1.8 14 mA, DT vreg-0.9 24 mA): high-power mode. */
+ 	(void)sweet_rpm_ldoa_load(12, 1800000, 14);     /* PCIe PHY 1.8 V */
+@@ -3415,7 +3418,18 @@ wl_join(void)
+ {
+ 	uint32_t ch = wl_bss.ch, freq = ch <= 14 ? 2407 + 5 * ch : 5000 + 5 * ch, nr;
+ 	bool g = ch <= 14;
+-	printf("SAILFISH WLAN: joining \"%s\": ch %u (%u MHz) snr %u cap %#x\n", wl_ssid, ch, freq, wl_bss.snr, wl_bss.cap);
++	printf("SAILFISH WLAN: joining \"%s\" (%02x:%02x:%02x:%02x:%02x:%02x): ch %u (%u MHz) snr %u cap %#x\n",
++	    wl_ssid, wl_bss.bssid[0], wl_bss.bssid[1], wl_bss.bssid[2], wl_bss.bssid[3], wl_bss.bssid[4],
++	    wl_bss.bssid[5], ch, freq, wl_bss.snr, wl_bss.cap);
++	uint8_t j_sts = 0, j_en = 0, j_pc = 0;
++	(void)sweet_pmic_read(0x151u, 0x08, &j_sts);
++	if (!(j_sts & 0x80u)) {
++		(void)sweet_rpm_ldoa_load(18, 2850000, 30);
++		(void)sweet_pmic_read(0x151u, 0x08, &j_sts);
++	}
++	(void)sweet_pmic_read(0x151u, 0x46, &j_en);
++	(void)sweet_pmic_read(0x151u, 0x47, &j_pc);
++	printf("SAILFISH WLAN: join L18 sts=%#x en=%#x pc=%#x\n", j_sts, j_en, j_pc);
+ 	wl_eapol_len = 0;
+ 	wl_step("connect");
+ 	uint32_t ps[2] = { 0, 0 };                      /* vdev 0: power save off */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d0f9a26..5ca2e73 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -97,6 +97,8 @@ extern "C" void sweet_fbcon_wait(void);
+ extern "C" void sweet_fbcon_flip(uint64_t pa, uint32_t stride);
+ extern "C" void sweet_fbcon_blank(bool blank);
+ extern "C" bool sweet_fbcon_dcs(uint8_t cmd, uint8_t param);
++extern "C" bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++extern "C" bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
+ #include "../../../bsd/dev/sweet_gpu.h"
+ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ /* Read by bsd/dev/sweet_perf.c. */
+@@ -256,19 +258,48 @@ AppleARMBacklight::startBacklight(void)
+ 	return true;
+ }
+ 
+-/* fWL gate held. */
++/* fWL gate held. LEX820 uses PMI8994 WLED4 (SID 3: ctrl 0x3d8, sink 0x3d9, strings 0 & 1). */
+ void
+ AppleARMBacklight::apply(uint32_t level)
+ {
+ 	if (fKnown && level == fLevel) {
+ 		return;
+ 	}
+-	bool ok = sweet_fbcon_dcs(0x51, (uint8_t)level);
++	if (!fKnown) {
++		uint8_t c46 = 0, s46 = 0, l0 = 0, m0 = 0;
++		(void)sweet_pmic_read(0x3d8u, 0x46, &c46);
++		(void)sweet_pmic_read(0x3d9u, 0x46, &s46);
++		(void)sweet_pmic_read(0x3d9u, 0x57, &l0);
++		(void)sweet_pmic_read(0x3d9u, 0x58, &m0);
++		IOLog("SWEET BL: WLED4 init ctrl46=%#x sink46=%#x str0=%#x\n",
++		    c46, s46, (unsigned)l0 | (((unsigned)m0 & 0xfu) << 8));
++	}
++	uint32_t w = level ? (level * 4095u) / SWEET_BL_MAX : 0u;
++	if (level && w < 16u) {
++		w = 16u;
++	}
++	uint8_t lsb = (uint8_t)(w & 0xffu);
++	uint8_t msb = (uint8_t)((w >> 8) & 0x0fu);
++	bool ok = sweet_pmic_write(0x3d9u, 0x57, lsb) &&
++	    sweet_pmic_write(0x3d9u, 0x58, msb) &&
++	    sweet_pmic_write(0x3d9u, 0x67, lsb) &&
++	    sweet_pmic_write(0x3d9u, 0x68, msb) &&
++	    sweet_pmic_write(0x3d9u, 0x47, 0x03);
++	IODelay(1000);
++	ok = ok && sweet_pmic_write(0x3d9u, 0x47, 0x00);
++	if (level == 0) {
++		ok = ok && sweet_pmic_write(0x3d8u, 0x46, 0x00);
++	} else if (!fKnown || fLevel == 0) {
++		ok = ok && sweet_pmic_write(0x3d9u, 0x46, 0x30) &&
++		    sweet_pmic_write(0x3d8u, 0x46, 0x80);
++	}
+ 	if (!ok || !fKnown) {
+-		IOLog("SWEET BL: panel level %u %s\n", level, ok ? "set" : "FAILED (no DSI command done)");
++		IOLog("SWEET BL: WLED4 level %u (12b=%u) %s\n", level, w, ok ? "set" : "FAILED");
++	}
++	if (ok) {
++		fKnown = true;
++		fLevel = level;
+ 	}
+-	fKnown = true;
+-	fLevel = level;
+ }
+ 
+ void
