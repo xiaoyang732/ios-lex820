@@ -1,0 +1,652 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 3472853..e2194ac 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -1502,6 +1502,8 @@ extern bool sailfish_wlan_iokit_attach(const uint8_t *mac);    /* iokit/Kernel/a
+ extern void sailfish_wlan_iokit_link(bool up);
+ extern void sailfish_wlan_iokit_input(mbuf_t m);
+ extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t len);  /* Apple80211 event for wifid */
++extern void sailfish_wlan_iokit_stats(uint32_t *out_cb, uint32_t *in_cb);
++void sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd, int ret);
+ #define A80211_EV_POWER_CHANGED 1
+ #define A80211_EV_SSID_CHANGED  2
+ #define A80211_EV_BSSID_CHANGED 3
+@@ -1509,6 +1511,51 @@ extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t
+ #define A80211_EV_ASSOC_DONE    9
+ #define A80211_EV_SCAN_DONE     10
+ 
++static uint32_t wl_rx_up, wl_rx_snap, wl_rx_nosnap, wl_rx_nondata;
++static uint32_t wl_rx_eapol, wl_rx_ipv4, wl_rx_ipv6, wl_rx_arp, wl_rx_other;
++static uint32_t wl_rx_nomem, wl_rx_to_iokit;
++
++static void
++wl_trace_ipv4(const char *dir, const uint8_t *e, uint32_t len)
++{
++	if (len < 14u + 20u || e[12] != 0x08 || e[13] != 0x00) {
++		return;
++	}
++	const uint8_t *ip = e + 14;
++	if ((ip[0] >> 4) != 4 || ip[9] != 17) {
++		return;
++	}
++	uint32_t ihl = (ip[0] & 15u) * 4u;
++	if (ihl < 20u || len < 14u + ihl + 8u || (ip[6] & 0x1fu) || ip[7]) {
++		return;
++	}
++	const uint8_t *udp = ip + ihl;
++	uint16_t sp = (uint16_t)(udp[0] << 8 | udp[1]);
++	uint16_t dp = (uint16_t)(udp[2] << 8 | udp[3]);
++	if ((sp == 68 && dp == 67) || (sp == 67 && dp == 68)) {
++		uint32_t dtype = 0;
++		const uint8_t *d = udp + 8;
++		uint32_t dlen = len - (14u + ihl + 8u);
++		if (dlen >= 243u && d[236] == 0x63 && d[237] == 0x82 && d[238] == 0x53 && d[239] == 0x63) {
++			for (uint32_t i = 240; i < dlen && d[i] != 255;) {
++				if (d[i] == 0) {
++					i++;
++					continue;
++				}
++				if (i + 2u > dlen || i + 2u + d[i + 1] > dlen) {
++					break;
++				}
++				if (d[i] == 53 && d[i + 1] >= 1) {
++					dtype = d[i + 2];
++					break;
++				}
++				i += 2u + d[i + 1];
++			}
++		}
++		printf("SAILFISH WLAN: DHCP %s %u->%u type=%u len=%u\n", dir, sp, dp, dtype, len);
++	}
++}
++
+ /* Native-wifi data frame (header, LLC/SNAP at o) -> Ethernet frame to the interface. */
+ static void
+ wl_if_input(const volatile uint8_t *p, uint32_t len, uint32_t o)
+@@ -1520,6 +1567,7 @@ wl_if_input(const volatile uint8_t *p, uint32_t len, uint32_t o)
+ 		if (m) {
+ 			mbuf_freem(m);
+ 		}
++		wl_rx_nomem++;
+ 		return;
+ 	}
+ 	uint8_t *e = mbuf_data(m);
+@@ -1529,8 +1577,10 @@ wl_if_input(const volatile uint8_t *p, uint32_t len, uint32_t o)
+ 	e[12] = p[o + 6];
+ 	e[13] = p[o + 7];
+ 	memcpy(e + ETHER_HDR_LEN, (const void *)(p + o + 8), n);
++	wl_trace_ipv4("RX", e, ETHER_HDR_LEN + n);
+ 	mbuf_setlen(m, ETHER_HDR_LEN + n);
+ 	mbuf_pkthdr_setlen(m, ETHER_HDR_LEN + n);
++	wl_rx_to_iokit++;
+ 	sailfish_wlan_iokit_input(m);
+ }
+ 
+@@ -1545,12 +1595,39 @@ wl_rx_msdu(const volatile uint8_t *p, uint32_t len, uint32_t att)
+ 		printf("SAILFISH WLAN: rx msdu len %u att %#x fc %02x%02x\n", len, att, p[0], p[1]);
+ 	}
+ 	wl_htt_rx++;
++	bool up = wl_net_up;
++	if (up) {
++		wl_rx_up++;
++		if (wl_rx_up <= 16 && len >= 2) {
++			printf("SAILFISH WLAN: RX-UP #%u len=%u att=%#x fc=%02x%02x ds=%u qos=%u prot=%u\n",
++			    wl_rx_up, len, att, p[0], p[1], p[1] & 3u, (p[0] & 0x80u) ? 1u : 0u, (p[1] & 0x40u) ? 1u : 0u);
++		}
++	}
+ 	for (uint32_t o = 24; o + 8 <= len && o <= 32; o += 2) {        /* header: 24, 26 (QoS), 30 (4 addr), 32 */
+ 		if (p[o] != 0xaa || p[o + 1] != 0xaa || p[o + 2] != 3 || p[o + 3] || p[o + 4] || p[o + 5]) {
+ 			continue;
+ 		}
+ 		uint16_t type = (uint16_t)(p[o + 6] << 8 | p[o + 7]);
+-		if (wl_net_up && type != 0x888e && (p[0] & 0x0c) == 0x08) {
++		if (up) {
++			wl_rx_snap++;
++			if (wl_rx_up <= 16) {
++				printf("SAILFISH WLAN: RX-SNAP #%u off=%u type=%04x len=%u\n", wl_rx_up, o, type, len);
++			}
++			if (type == 0x888e) {
++				wl_rx_eapol++;
++			} else if ((p[0] & 0x0c) != 0x08) {
++				wl_rx_nondata++;
++			} else if (type == 0x0800) {
++				wl_rx_ipv4++;
++			} else if (type == 0x0806) {
++				wl_rx_arp++;
++			} else if (type == 0x86dd) {
++				wl_rx_ipv6++;
++			} else {
++				wl_rx_other++;
++			}
++		}
++		if (up && type != 0x888e && (p[0] & 0x0c) == 0x08) {
+ 			wl_if_input(p, len, o);
+ 			return;
+ 		}
+@@ -1563,6 +1640,16 @@ wl_rx_msdu(const volatile uint8_t *p, uint32_t len, uint32_t att)
+ 		}
+ 		return;
+ 	}
++	if (up) {
++		wl_rx_nosnap++;
++		if (wl_rx_nosnap <= 8) {
++			printf("SAILFISH WLAN: RX-NOSNAP #%u len=%u att=%#x\n", wl_rx_nosnap, len, att);
++			for (uint32_t i = 0; i + 8 <= len && i < 48; i += 8) {
++				printf("SAILFISH WLAN:   +%02u: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    i, p[i], p[i + 1], p[i + 2], p[i + 3], p[i + 4], p[i + 5], p[i + 6], p[i + 7]);
++			}
++		}
++	}
+ }
+ 
+ /* Send an HTC frame (payload already at D_TX + 8 + CE slot) on eid through CE c. */
+@@ -2038,6 +2125,9 @@ static struct wl_net {
+ 	uint8_t ie[1024];
+ } wl_nets[WL_NETS];
+ static uint32_t wl_nnets, wl_scan_next;         /* entries; next one SCAN_RESULT returns */
++static struct wl_net wl_current_net;            /* snapshot of associated AP independent of wl_nets */
++static bool wl_current_valid;
++static uint32_t wl_scan_cached;
+ static volatile bool wl_scan_req;               /* wifid asked for a scan (SCAN_REQ): wl_run does it */
+ 
+ /* wifid's join / leave / power requests for the Wi-Fi thread (under wl_ifq_lock), and their state. */
+@@ -2069,6 +2159,36 @@ static bool
+ wl_scan(void)
+ {
+ 	static bool ready;
++	if (wl_net_up) {
++		lck_mtx_lock(wl_ifq_lock);
++		bool cur_ok = wl_current_valid;
++		struct wl_net cur = wl_current_net;
++		lck_mtx_unlock(wl_ifq_lock);
++		if (cur_ok) {
++			bool has = false;
++			for (uint32_t i = 0; i < wl_nnets; i++) {
++				if (memcmp(wl_nets[i].bssid, cur.bssid, 6) == 0) {
++					has = true;
++					break;
++				}
++			}
++			if (!has) {
++				if (wl_nnets < WL_NETS) {
++					wl_nets[wl_nnets] = cur;
++					wl_nnets++;
++				} else {
++					wl_nets[0] = cur;
++				}
++			}
++		}
++		wl_scan_next = 0;
++		wl_scan_cached++;
++		if (wl_scan_cached <= 10 || (wl_scan_cached % 20) == 0) {
++			printf("SAILFISH WLAN: connected scan cached #%u nets=%u cur=%u\n",
++			    wl_scan_cached, wl_nnets, cur_ok ? 1u : 0u);
++		}
++		return wl_nnets != 0;
++	}
+ 	bool quiet = ready;                             /* rescans for wifid: only the summary line */
+ 	uint32_t *w0 = (uint32_t *)wl_htc_tx_payload(&ce3), *w = w0;
+ 	if (ready) {
+@@ -2222,7 +2342,7 @@ scan:
+ 					}
+ 				}
+ 			} else if (wl_nnets < WL_NETS) {
+-				struct wl_net *net = &wl_nets[wl_nnets++];
++				struct wl_net *net = &wl_nets[wl_nnets];
+ 				nseen++;
+ 				memcpy(net->bssid, bssid, 6);
+ 				net->ch = ch;
+@@ -2236,6 +2356,7 @@ scan:
+ 				if (ssid_ie) {
+ 					memcpy(net->ssid, ssid_ie, ssid_len);
+ 				}
++				wl_nnets++;
+ 				if (!quiet) {
+ 					printf("SAILFISH WLAN: BSS %02x:%02x:%02x:%02x:%02x:%02x ch %u (rx %u) snr %u \"%s\"\n",
+ 					    bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5], ch, rx_ch, snr, ssid);
+@@ -2914,26 +3035,89 @@ wl_rekey(void)
+  * the Wi-Fi thread converts and sends them (wl_run).
+  */
+ #define WL_IFQ 64u
+-static lck_mtx_t *wl_ifq_lock;
++static lck_mtx_t *wl_ifq_lock, *wl_a80211_lock;
+ static mbuf_t wl_ifq[WL_IFQ];
+ static uint32_t wl_ifq_head, wl_ifq_count;
++static uint32_t wl_out_calls, wl_out_enqueued, wl_out_down, wl_out_full, wl_out_flushed, wl_out_highwater;
++static uint32_t wl_a80211_cur_ok, wl_a80211_cur_err, wl_a80211_scan_match;
+ 
+ void sailfish_wlan_output(mbuf_t m);
+ 
+ void
+ sailfish_wlan_output(mbuf_t m)
+ {
++	uint8_t eth[14] = { 0 };
++	size_t len = mbuf_pkthdr_len(m);
++	uint32_t type = 0;
++	if (len >= sizeof(eth) && mbuf_copydata(m, 0, sizeof(eth), eth) == 0) {
++		type = ((uint32_t)eth[12] << 8) | eth[13];
++	}
+ 	lck_mtx_lock(wl_ifq_lock);
+-	if (wl_ifq_count == WL_IFQ || !wl_net_up) {
++	uint32_t seq = ++wl_out_calls;
++	bool up = wl_net_up;
++	bool full = wl_ifq_count == WL_IFQ;
++	uint32_t depth = wl_ifq_count;
++	if (!up || full) {
++		if (!up) {
++			wl_out_down++;
++		} else {
++			wl_out_full++;
++		}
+ 		lck_mtx_unlock(wl_ifq_lock);
++		if (seq <= 32) {
++			printf("SAILFISH WLAN: OUT #%u DROP up=%u full=%u len=%u eth=%04x q=%u\n",
++			    seq, up ? 1u : 0u, full ? 1u : 0u, (unsigned)len, type, depth);
++		}
+ 		mbuf_freem(m);
+ 		return;
+ 	}
+ 	wl_ifq[(wl_ifq_head + wl_ifq_count++) % WL_IFQ] = m;
++	wl_out_enqueued++;
++	depth = wl_ifq_count;
++	if (depth > wl_out_highwater) {
++		wl_out_highwater = depth;
++	}
+ 	lck_mtx_unlock(wl_ifq_lock);
++	if (seq <= 32) {
++		printf("SAILFISH WLAN: OUT #%u QUEUED len=%u eth=%04x q=%u\n", seq, (unsigned)len, type, depth);
++	}
+ 	wl_kick();
+ }
+ 
++void
++sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd, int ret)
++{
++	ifnet_t ifp = NULL;
++	if (ifnet_find_by_name("en0", &ifp) != 0 || !ifp) {
++		printf("SAILFISH WLAN: IFSTATE %s: no en0\n", tag ? tag : "?");
++		return;
++	}
++	uint16_t fl = ifnet_flags(ifp);
++	uint32_t efl = ifnet_eflags(ifp);
++	struct ifnet_stats_param sp;
++	bzero(&sp, sizeof(sp));
++	(void)ifnet_stat(ifp, &sp);
++	uint8_t ip4[4] = { 0 };
++	ifaddr_t *addrs = NULL;
++	if (ifnet_get_address_list(ifp, &addrs) == 0 && addrs) {
++		for (int i = 0; addrs[i] != NULL; i++) {
++			struct sockaddr_storage ss;
++			bzero(&ss, sizeof(ss));
++			if (ifaddr_address(addrs[i], (struct sockaddr *)&ss, sizeof(ss)) == 0 && ss.ss_family == AF_INET) {
++				struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
++				memcpy(ip4, &sin->sin_addr, 4);
++				break;
++			}
++		}
++		ifnet_free_address_list(addrs);
++	}
++	ifnet_release(ifp);
++	printf("SAILFISH WLAN: IFSTATE %s proc=%s cmd=%#lx ret=%d flags=%#x(UP=%u RUN=%u) eflags=%#x ip=%u.%u.%u.%u opkts=%llu ipkts=%llu oerr=%llu ierr=%llu\n",
++	    tag ? tag : "?", proc ? proc : "-", cmd, ret, (unsigned)fl, (fl & IFF_UP) ? 1u : 0u, (fl & IFF_RUNNING) ? 1u : 0u,
++	    efl, ip4[0], ip4[1], ip4[2], ip4[3], (unsigned long long)sp.packets_out, (unsigned long long)sp.packets_in,
++	    (unsigned long long)sp.errors_out, (unsigned long long)sp.errors_in);
++}
++
+ /*
+  * Apple80211 requests: IO80211.framework (wifid, Settings) sends
+  * SIOCGA80211/SIOCSA80211 {ifname, type, value, len, data} to the
+@@ -2978,7 +3162,7 @@ sailfish_wlan_output(mbuf_t m)
+ #define A80211_ASR_LEN          0x48c
+ #define WL_NOISE_DBM            (-95)
+ 
+-int sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len);
++int sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len, const char *proc);
+ 
+ /* Channel {version, number, flags (20 MHz, band, active scan on 2.4 GHz)} at w. */
+ static void
+@@ -3018,15 +3202,21 @@ wl_a80211_asr(uint8_t *r, const struct wl_net *net)
+ }
+ 
+ int
+-sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
++sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len, const char *proc)
+ {
+-	static uint8_t seen[2][512];
++	static uint8_t seen[2][2][512];
+ 	static uint8_t r[A80211_ASR_LEN];
++	static struct wl_net cur;
+ 	static uint32_t w[2 + 3 * 128];
++	if (wl_a80211_lock) {
++		lck_mtx_lock(wl_a80211_lock);
++	}
+ 	uint8_t *b = (uint8_t *)w;
+ 	uint32_t n = 0;
+ 	int err = EOPNOTSUPP;
++	lck_mtx_lock(wl_ifq_lock);
+ 	bool up = wl_net_up;
++	lck_mtx_unlock(wl_ifq_lock);
+ 	bzero(w, sizeof(w));
+ 	w[0] = 1;                                       /* version */
+ 	if (set) {
+@@ -3171,20 +3361,41 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 			strlcpy((char *)b, type == A80211_DRIVER_VERSION ? "sailfish: QCA6174 (bsd/dev/sailfish_wlan.c)" : "QCA6174", 256);
+ 			n = 256;
+ 			break;
+-		case A80211_SCAN_RESULT:                /* next record of the last scan, EIO after the last */
+-		case A80211_CURRENT_NETWORK:            /* the joined BSS as a scan record */
+-			err = type == A80211_SCAN_RESULT ? EIO : ENXIO;
+-			for (uint32_t i = type == A80211_SCAN_RESULT ? wl_scan_next : 0; i < wl_nnets; i++) {
+-				if (type == A80211_CURRENT_NETWORK && (!up || memcmp(wl_nets[i].bssid, wl_bss.bssid, 6) != 0)) {
+-					continue;
++		case A80211_CURRENT_NETWORK: {          /* the joined BSS independent of scan cache */
++			lck_mtx_lock(wl_ifq_lock);
++			bool valid = wl_net_up && wl_current_valid;
++			if (valid) {
++				cur = wl_current_net;
++			}
++			lck_mtx_unlock(wl_ifq_lock);
++			if (!valid) {
++				err = ENXIO;
++				wl_a80211_cur_err++;
++			} else {
++				bzero(r, sizeof(r));
++				wl_a80211_asr(r, &cur);
++				err = copyout(r, data, *len < sizeof(r) ? *len : sizeof(r));
++				if (!err) {
++					wl_a80211_cur_ok++;
++				} else {
++					wl_a80211_cur_err++;
+ 				}
++			}
++			break;
++		}
++		case A80211_SCAN_RESULT:                /* next record of the last scan, EIO after the last */
++			err = EIO;
++			if (wl_scan_next < wl_nnets) {
++				uint32_t i = wl_scan_next;
+ 				bzero(r, sizeof(r));
+ 				wl_a80211_asr(r, &wl_nets[i]);
+-				if (type == A80211_SCAN_RESULT) {
++				err = copyout(r, data, *len < sizeof(r) ? *len : sizeof(r));
++				if (!err) {
+ 					wl_scan_next = i + 1;
++					if (up && memcmp(wl_nets[i].bssid, wl_bss.bssid, 6) == 0) {
++						wl_a80211_scan_match++;
++					}
+ 				}
+-				err = copyout(r, data, *len < sizeof(r) ? *len : sizeof(r));
+-				break;
+ 			}
+ 			break;
+ 		}
+@@ -3192,9 +3403,17 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 	if (n) {
+ 		err = copyout(w, data, n < *len ? n : *len);
+ 	}
+-	if (seen[set ? 1 : 0][type & 0x1ff] < 2 && type != A80211_SCAN_RESULT) {
+-		seen[set ? 1 : 0][type & 0x1ff]++;
+-		printf("SAILFISH 80211: %s %u val %d len %u -> %d\n", set ? "set" : "get", type, *val, *len, err);
++	bool important = type == 1 || type == 2 || type == 4 || type == 8 || type == 9 || type == 10 ||
++	    type == 13 || type == 16 || type == 18 || type == 20 || type == 21 || type == 22 ||
++	    type == 51 || type == 103 || type == 346 || type == 387 || type == 390;
++	uint8_t lim = important ? 6 : 2;
++	if (seen[up ? 1 : 0][set ? 1 : 0][type & 0x1ff] < lim && type != A80211_SCAN_RESULT) {
++		seen[up ? 1 : 0][set ? 1 : 0][type & 0x1ff]++;
++		printf("SAILFISH 80211: %s %u (%s up=%u) val %d len %u -> %d\n",
++		    set ? "set" : "get", type, proc ? proc : "?", up ? 1u : 0u, *val, *len, err);
++	}
++	if (wl_a80211_lock) {
++		lck_mtx_unlock(wl_a80211_lock);
+ 	}
+ 	return err;
+ }
+@@ -3308,20 +3527,21 @@ wl_link_changed(bool up, bool involuntary)
+ 	int32_t rssi = up ? (int)wl_bss.snr + WL_NOISE_DBM : 0;
+ 	uint16_t snr = up ? (uint16_t)wl_bss.snr : 0, noise = (uint16_t)WL_NOISE_DBM;
+ 	uint32_t reason = involuntary ? 4 : 0;
++	mbuf_t dropq[WL_IFQ];
++	uint32_t ndrop = 0;
++	lck_mtx_lock(wl_ifq_lock);
+ 	wl_net_up = up;
+ 	if (!up) {
+-		mbuf_t dropq[WL_IFQ];
+-		uint32_t ndrop = 0;
+-		lck_mtx_lock(wl_ifq_lock);
+ 		while (wl_ifq_count && ndrop < WL_IFQ) {
+ 			dropq[ndrop++] = wl_ifq[wl_ifq_head];
+ 			wl_ifq_head = (wl_ifq_head + 1) % WL_IFQ;
+ 			wl_ifq_count--;
+ 		}
+-		lck_mtx_unlock(wl_ifq_lock);
+-		for (uint32_t i = 0; i < ndrop; i++) {
+-			mbuf_freem(dropq[i]);
+-		}
++		wl_out_flushed += ndrop;
++	}
++	lck_mtx_unlock(wl_ifq_lock);
++	for (uint32_t i = 0; i < ndrop; i++) {
++		mbuf_freem(dropq[i]);
+ 	}
+ 	sailfish_wlan_iokit_link(up);
+ 	ev[0] = !up;
+@@ -3464,10 +3684,23 @@ wl_run(void)
+ 		}
+ 		if (wl_ms() >= next) {                  /* status every 10 s */
+ 			next += 10000;
++			uint32_t cb_out = 0, cb_in = 0;
++			sailfish_wlan_iokit_stats(&cb_out, &cb_in);
++			lck_mtx_lock(wl_ifq_lock);
++			uint32_t oc = wl_out_calls, oq = wl_out_enqueued, od = wl_out_down;
++			uint32_t of = wl_out_full, ofl = wl_out_flushed, ohi = wl_out_highwater, qcur = wl_ifq_count;
++			bool up_now = wl_net_up, cur_now = wl_current_valid;
++			lck_mtx_unlock(wl_ifq_lock);
+ 			printf("SAILFISH WLAN: run: tx %u (drop %u) rx %u, irqs %u, tx out %u, ifq %u, fw_ind %#x, ltssm %#x lnk %#x, %d.%d C (sensor %d.%d)\n", tx, txdrop,
+-			    wl_htt_rx - rx0, wl_irqs, (uint16_t)(wl_tx_id - wl_txc_n), wl_ifq_count, rd(wl_bar, Q_FW_IND),
++			    wl_htt_rx - rx0, wl_irqs, (uint16_t)(wl_tx_id - wl_txc_n), qcur, rd(wl_bar, Q_FW_IND),
+ 			    rd(wl_dbi, 0x728) & 0x3fu, rd(wl_dbi, DBI_LINK_STATUS) >> 16, wl_temp() / 10, (wl_temp() % 10 + 10) % 10,
+ 			    wl_temp_max_id / 16, wl_temp_max_id % 16);
++			sailfish_wlan_log_ifstate("10s", NULL, 0, 0);
++			printf("SAILFISH WLAN: diag: up=%u cur=%u cb_out=%u cb_in=%u out(%u/%u/%u/%u/%u/hi=%u) rx(up=%u/snap=%u/no=%u/v4=%u/v6=%u/arp=%u/oth=%u/iok=%u/mem=%u) a80211(ok=%u/err=%u/sc=%u/sm=%u)\n",
++			    up_now ? 1u : 0u, cur_now ? 1u : 0u, cb_out, cb_in,
++			    oc, oq, od, of, ofl, ohi,
++			    wl_rx_up, wl_rx_snap, wl_rx_nosnap, wl_rx_ipv4, wl_rx_ipv6, wl_rx_arp, wl_rx_other, wl_rx_to_iokit, wl_rx_nomem,
++			    wl_a80211_cur_ok, wl_a80211_cur_err, wl_scan_cached, wl_a80211_scan_match);
+ 		}
+ 		mbuf_t m = NULL;
+ 		lck_mtx_lock(wl_ifq_lock);
+@@ -3480,6 +3713,7 @@ wl_run(void)
+ 		if (m) {
+ 			size_t len = mbuf_pkthdr_len(m);
+ 			if (len > ETHER_HDR_LEN && len <= sizeof(fr) && mbuf_copydata(m, 0, len, fr) == 0) {
++				wl_trace_ipv4("TX", fr, (uint32_t)len);
+ 				if (wl_net_up && wl_data_tx(fr, (uint16_t)(fr[12] << 8 | fr[13]), fr + ETHER_HDR_LEN, (uint32_t)(len - ETHER_HDR_LEN))) {
+ 					tx++;
+ 				} else {
+@@ -3767,6 +4001,15 @@ wl_connect(void)
+ 	if (!wl_join()) {
+ 		return false;
+ 	}
++	for (uint32_t i = 0; i < wl_nnets; i++) {
++		if (memcmp(wl_nets[i].bssid, wl_bss.bssid, 6) == 0) {
++			lck_mtx_lock(wl_ifq_lock);
++			wl_current_net = wl_nets[i];
++			wl_current_valid = true;
++			lck_mtx_unlock(wl_ifq_lock);
++			break;
++		}
++	}
+ 	sweet_log_kick();
+ 	wl_link_changed(true, false);                   /* configd's IPConfiguration runs DHCP now */
+ 	sweet_log_kick();
+@@ -3811,9 +4054,16 @@ wl_requests(void)
+ 	bool left = false;
+ 	if ((q.leave || q.join) && wl_net_up) {
+ 		printf("SAILFISH WLAN: leaving \"%s\" (asked by wifid)\n", wl_ssid);
++		lck_mtx_lock(wl_ifq_lock);
++		wl_current_valid = false;
++		lck_mtx_unlock(wl_ifq_lock);
+ 		wl_link_changed(false, false);
+ 		wl_leave();
+ 		left = true;
++	} else if (q.leave) {
++		lck_mtx_lock(wl_ifq_lock);
++		wl_current_valid = false;
++		lck_mtx_unlock(wl_ifq_lock);
+ 	}
+ 	if (q.join) {
+ 		uint32_t res = 2;
+@@ -3849,6 +4099,10 @@ wl_requests(void)
+ 				}
+ 				wl_joining = true;
+ 				if (wl_join()) {
++					lck_mtx_lock(wl_ifq_lock);
++					wl_current_net = *n;
++					wl_current_valid = true;
++					lck_mtx_unlock(wl_ifq_lock);
+ 					res = 1;
+ 				} else {
+ 					res = wl_auth_fail ? 21 : 2;
+@@ -3862,6 +4116,11 @@ wl_requests(void)
+ 		bzero(&q, sizeof(q));
+ 		printf("SAILFISH WLAN: join for wifid: result %u\n", res);
+ 		wl_join_result = res;
++		if (res == 1) {
++			lck_mtx_lock(wl_ifq_lock);
++			wl_net_up = true;
++			lck_mtx_unlock(wl_ifq_lock);
++		}
+ 		sailfish_wlan_iokit_event(A80211_EV_ASSOC_DONE, NULL, 0);
+ 		if (res == 1) {
+ 			wl_link_changed(true, false);   /* after ASSOC_DONE, as wifid expects */
+@@ -3915,7 +4174,9 @@ sailfish_wlan_init(void)
+ 	if (!on) {
+ 		return;
+ 	}
+-	wl_ifq_lock = lck_mtx_alloc_init(lck_grp_alloc_init("sailfish_wlan", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
++	lck_grp_t *grp = lck_grp_alloc_init("sailfish_wlan", LCK_GRP_ATTR_NULL);
++	wl_ifq_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++	wl_a80211_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
+ 	if (kernel_thread_start(wl_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/iokit/Kernel/arm/SailfishWLAN.cpp b/iokit/Kernel/arm/SailfishWLAN.cpp
+index 18a32de..7811eaf 100644
+--- a/iokit/Kernel/arm/SailfishWLAN.cpp
++++ b/iokit/Kernel/arm/SailfishWLAN.cpp
+@@ -36,7 +36,11 @@ extern "C" {
+ 
+ /* bsd/dev/sailfish_wlan.c */
+ extern "C" void sailfish_wlan_output(mbuf_t m);
+-extern "C" int sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len);
++extern "C" int sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len, const char *proc);
++extern "C" void sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd, int ret);
++extern "C" void sailfish_wlan_iokit_stats(uint32_t *out_cb, uint32_t *in_cb);
++
++static uint32_t gOutCb, gInCb;
+ 
+ #define WLAN_SPEED      54000000ULL     /* legacy 11g rates for now */
+ #define SIOCSA80211     0x802869c8UL    /* _IOW('i', 200, struct apple80211req) */
+@@ -77,15 +81,18 @@ SInt32
+ IO80211Interface::performCommand(IONetworkController *ctr, unsigned long cmd, void *arg0, void *arg1)
+ {
+ 	static int logged;
++	const char *pname = current_proc() ? proc_best_name(current_proc()) : "?";
+ 	if ((cmd == SIOCGA80211 || cmd == SIOCSA80211) && arg1) {
+ 		struct apple80211req *r = (struct apple80211req *)arg1;
+ 		return sailfish_wlan_a80211(cmd == SIOCSA80211, (uint32_t)r->req_type, &r->req_val, (user_addr_t)r->req_data,
+-		           &r->req_len);
++		           &r->req_len, pname);
+ 	}
+ 	SInt32 ret = IOEthernetInterface::performCommand(ctr, cmd, arg0, arg1);
+-	if (logged < 40) {
++	if (cmd == 0x80206910UL) {
++		sailfish_wlan_log_ifstate("SIOCSIFFLAGS", pname, cmd, (int)ret);
++	} else if (logged < 40) {
+ 		logged++;
+-		IOLog("SAILFISH WLAN: ioctl %#lx from %s -> %d\n", cmd, current_proc() ? proc_best_name(current_proc()) : "?", (int)ret);
++		IOLog("SAILFISH WLAN: ioctl %#lx from %s -> %d\n", cmd, pname, (int)ret);
+ 	}
+ 	return ret;
+ }
+@@ -165,12 +172,14 @@ SailfishWLAN::getWorkLoop(void) const
+ IOReturn
+ SailfishWLAN::enable(IONetworkInterface *netif __unused)
+ {
++	sailfish_wlan_log_ifstate("enable", NULL, 0, 0);
+ 	return kIOReturnSuccess;
+ }
+ 
+ IOReturn
+ SailfishWLAN::disable(IONetworkInterface *netif __unused)
+ {
++	sailfish_wlan_log_ifstate("disable", NULL, 0, 0);
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -184,6 +193,10 @@ SailfishWLAN::getHardwareAddress(IOEthernetAddress *addr)
+ UInt32
+ SailfishWLAN::outputPacket(mbuf_t m, void *param __unused)
+ {
++	uint32_t n = __atomic_add_fetch(&gOutCb, 1u, __ATOMIC_RELAXED);
++	if (n <= 32) {
++		IOLog("SAILFISH WLAN: outputPacket #%u len=%u\n", n, (unsigned)mbuf_pkthdr_len(m));
++	}
+ 	sailfish_wlan_output(m);        /* takes the mbuf */
+ 	return kIOReturnOutputSuccess;
+ }
+@@ -260,23 +273,34 @@ SailfishWLAN::event(uint32_t code, const void *data, uint32_t len)
+ 		ev.dv[1].data_length = len;
+ 		ev.dv[1].data_ptr = __DECONST(void *, data);
+ 	}
+-	kev_post_msg(&ev);
++	int kr = kev_post_msg(&ev);
++	static uint32_t scan_ev_n;
++	if (kr != 0 || code != 10 || ++scan_ev_n <= 10) {
++		IOLog("SAILFISH WLAN: A80211 event code=%u len=%u ret=%d\n", code, len, kr);
++	}
+ }
+ 
+ void
+ SailfishWLAN::link(bool up)
+ {
+-	setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, fMedium,
++	bool ok = setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, fMedium,
+ 	    up ? WLAN_SPEED : 0);
+-	IOLog("SAILFISH WLAN: link %s\n", up ? "up" : "down");
++	IOLog("SAILFISH WLAN: link %s (setLinkStatus=%u)\n", up ? "up" : "down", ok ? 1u : 0u);
++	sailfish_wlan_log_ifstate(up ? "link-up" : "link-down", NULL, 0, ok ? 0 : -1);
+ }
+ 
+ void
+ SailfishWLAN::input(mbuf_t m)
+ {
++	UInt32 len = (UInt32)mbuf_pkthdr_len(m);
++	uint32_t n = __atomic_add_fetch(&gInCb, 1u, __ATOMIC_RELAXED);
+ 	if (fNetif) {
+-		fNetif->inputPacket(m);
++		UInt32 cnt = fNetif->inputPacket(m);
++		if (n <= 16) {
++			IOLog("SAILFISH WLAN: inputPacket #%u len=%u cnt=%u\n", n, (unsigned)len, (unsigned)cnt);
++		}
+ 	} else {
++		IOLog("SAILFISH WLAN: inputPacket dropped (no fNetif)\n");
+ 		mbuf_freem(m);
+ 	}
+ }
+@@ -317,4 +341,15 @@ sailfish_wlan_iokit_input(mbuf_t m)
+ 		mbuf_freem(m);
+ 	}
+ }
++
++extern "C" void
++sailfish_wlan_iokit_stats(uint32_t *out_cb, uint32_t *in_cb)
++{
++	if (out_cb) {
++		*out_cb = __atomic_load_n(&gOutCb, __ATOMIC_RELAXED);
++	}
++	if (in_cb) {
++		*in_cb = __atomic_load_n(&gInCb, __ATOMIC_RELAXED);
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
