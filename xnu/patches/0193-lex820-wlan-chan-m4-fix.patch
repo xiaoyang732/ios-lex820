@@ -1,0 +1,491 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index d98983c..3472853 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -1469,9 +1469,32 @@ wl_stage2(void)
+ static uint8_t wl_wmi_ep = 0xff, wl_htt_ep = 0xff, wl_seq[8], wl_mac[6];
+ static uint32_t wl_htt_alloc, wl_htt_rd, wl_htt_rx;    /* HTT rx ring: host write and read index, MSDUs indicated */
+ static uint32_t wl_htt_types;                   /* HTT T2H message types seen (logged once each) */
++#define WL_TXSLOTS                      32u             /* slot = msdu id % 32; the firmware holds at most 31 */
++#define WL_TX_PENDING                   0xffu
++struct wl_tx_state {
++	uint8_t status;
++	bool busy;
++	bool mgmt;
++};
++static struct wl_tx_state wl_tx_state[WL_TXSLOTS];
++static uint32_t wl_txc_log_left = 32;
+ static int32_t wl_txc_id = -1;                  /* last HTT tx completion: msdu id, status */
+ static uint16_t wl_txc_n;                       /* tx completions so far (data and management) */
+ static uint32_t wl_txc_status;
++static uint64_t wl_ms(void);
++static void
++wl_tx_complete(uint32_t id, uint32_t status, bool mgmt)
++{
++	if (id >= WL_TXSLOTS || !wl_tx_state[id].busy || wl_tx_state[id].mgmt != mgmt) {
++		printf("SAILFISH WLAN: unexpected txc id=%u status=%u mgmt=%u\n", id, status, mgmt ? 1u : 0u);
++		return;
++	}
++	wl_tx_state[id].status = (uint8_t)status;
++	wl_tx_state[id].busy = false;
++	wl_txc_id = (int32_t)id;
++	wl_txc_status = status;
++	wl_txc_n++;
++}
+ static uint8_t wl_eapol[512];                   /* last EAPOL-Key frame received */
+ static uint32_t wl_eapol_len;
+ static bool wl_net_up;                          /* connected: data frames go to the IOKit interface */
+@@ -1655,14 +1678,12 @@ wl_htc_poll(uint32_t ms)
+ 				*(volatile uint32_t *)(wl_dma + D_HTT_IDX) = wl_htt_alloc;
+ 			}
+ 			if (eid == wl_htt_ep && len - tl >= 1 && f[8] == 14) {     /* MGMT_TX_COMPLETION */
+-				wl_txc_n++;
+ 				if (len - tl >= 12) {
+ 					uint32_t mid = (uint32_t)f[12] | ((uint32_t)f[13] << 8) |
+ 					    ((uint32_t)f[14] << 16) | ((uint32_t)f[15] << 24);
+ 					uint32_t mst = (uint32_t)f[16] | ((uint32_t)f[17] << 8) |
+ 					    ((uint32_t)f[18] << 16) | ((uint32_t)f[19] << 24);
+-					wl_txc_id = (int32_t)mid;
+-					wl_txc_status = mst;
++					wl_tx_complete(mid, mst, true);
+ 					printf("SAILFISH WLAN: mgmt txc id %u status %u\n", mid, mst);
+ 				}
+ 			}
+@@ -1697,16 +1718,23 @@ wl_htc_poll(uint32_t ms)
+ 				wl_htt_alloc = (wl_htt_alloc + cnt) & (HTT_RING_N - 1);
+ 				*(volatile uint32_t *)(wl_dma + D_HTT_IDX) = wl_htt_alloc;
+ 			}
+-			if (eid == wl_htt_ep && len - tl >= 6 && f[8] == 7) {  /* TX_COMPL_IND: status, count, ids */
+-				uint32_t nm = f[10];
+-				wl_txc_status = f[9] & 7u;
+-				wl_txc_n = (uint16_t)(wl_txc_n + nm);
+-				if (nm && 12 + 2 * nm <= 8 + len) {
+-					wl_txc_id = f[10 + 2 * nm] | f[11 + 2 * nm] << 8;     /* the last one */
+-				}
+-				if (!wl_net_up) {
+-					printf("SAILFISH WLAN: data txc nm=%u status=%u id=%d n=%u\n",
+-					    nm, wl_txc_status, wl_txc_id, wl_txc_n);
++			if (eid == wl_htt_ep && len - tl >= 4 && f[8] == 7) {  /* TX_COMPL_IND: status, count, ids */
++				uint32_t plen = len - tl, nm = f[10], status = f[9] & 7u;
++				if (!nm || nm > (plen - 4u) / 2u) {
++					printf("SAILFISH WLAN: bad data txc plen=%u nm=%u\n", plen, nm);
++				} else {
++					for (uint32_t i = 0; i < nm; i++) {
++						uint32_t o = 12u + 2u * i;
++						uint32_t id = f[o] | ((uint32_t)f[o + 1] << 8);
++						if (!wl_net_up || wl_txc_log_left) {
++							if (wl_net_up && wl_txc_log_left) {
++								wl_txc_log_left--;
++							}
++							printf("SAILFISH WLAN: data txc id=%u status=%u nm=%u t=%llu\n",
++							    id, status, nm, (unsigned long long)wl_ms());
++						}
++						wl_tx_complete(id, status, false);
++					}
+ 				}
+ 			}
+ 			wl_msg_len = len - tl;
+@@ -2144,42 +2172,75 @@ scan:
+ 			done = e == 2;                  /* COMPLETED */
+ 		} else if (ev == WMI_MGMT_RX_EVTID) {
+ 			mgmt++;
+-			uint32_t snr = le32(&wl_msg[12]), ch = le32(&wl_msg[8]), flen = 0;
++			uint32_t snr = le32(&wl_msg[12]), rx_ch = le32(&wl_msg[8]), ch = rx_ch, ie_ch = 0, flen = 0;
+ 			const uint8_t *fr = wl_mgmt_frame(&flen), *bssid = fr ? fr + 16 : NULL;
+ 			if (!fr || flen < 36 || (fr[0] != 0x80 && fr[0] != 0x50)) {
+ 				continue;                       /* beacons and probe responses only */
+ 			}
+-			bool dup = false;
+-			for (unsigned i = 0; i < wl_nnets && !dup; i++) {
+-				dup = memcmp(wl_nets[i].bssid, bssid, 6) == 0;
+-			}
+-			if (dup || wl_nnets >= WL_NETS) {
+-				continue;
+-			}
+-			struct wl_net *net = &wl_nets[wl_nnets++];
+-			nseen++;
+-			memcpy(net->bssid, bssid, 6);
+-			net->ch = ch;
+-			net->snr = snr;
+-			net->bint = fr[32] | fr[33] << 8;
+-			net->cap = fr[34] | fr[35] << 8;
+-			net->ie_len = (uint16_t)(flen - 36 < sizeof(net->ie) ? flen - 36 : sizeof(net->ie));
+-			memcpy(net->ie, fr + 36, net->ie_len);
+-			net->ssid_len = 0;
+ 			char ssid[33] = "";
+-			const uint8_t *rsn = NULL;
++			const uint8_t *rsn = NULL, *ssid_ie = NULL;
++			uint8_t ssid_len = 0;
+ 			for (uint32_t o = 36; o + 2 <= flen && o + 2 + fr[o + 1] <= flen; o += 2 + fr[o + 1]) {
+-				if (fr[o] == 0 && fr[o + 1] <= 32 && !ssid[0]) {
+-					net->ssid_len = fr[o + 1];
+-					memcpy(net->ssid, fr + o + 2, fr[o + 1]);
+-					for (int i = 0; i < fr[o + 1]; i++) {
+-						ssid[i] = (fr[o + 2 + i] >= 0x20 && fr[o + 2 + i] < 0x7f) ? (char)fr[o + 2 + i] : '?';
++				if (fr[o] == 0 && fr[o + 1] <= 32 && !ssid_ie) {
++					ssid_ie = &fr[o + 2];
++					ssid_len = fr[o + 1];
++					for (int j = 0; j < ssid_len; j++) {
++						ssid[j] = (ssid_ie[j] >= 0x20 && ssid_ie[j] < 0x7f) ? (char)ssid_ie[j] : '?';
+ 					}
+-					ssid[fr[o + 1]] = 0;
++					ssid[ssid_len] = 0;
++				} else if (fr[o] == 3 && fr[o + 1] == 1 && fr[o + 2] >= 1 && fr[o + 2] <= 14) {
++					ie_ch = fr[o + 2];      /* DS Parameter Set: true 2.4 GHz channel */
++				} else if (fr[o] == 61 && fr[o + 1] >= 1 && fr[o + 2] >= 1 && fr[o + 2] <= 196 && !ie_ch) {
++					ie_ch = fr[o + 2];      /* HT Operation: primary channel */
+ 				} else if (fr[o] == 0x30 && fr[o + 1] + 2u <= sizeof(wl_bss.rsn)) {
+ 					rsn = &fr[o];
+ 				}
+ 			}
++			if (ie_ch) {
++				ch = ie_ch;
++			}
++			int dup = -1;
++			for (unsigned i = 0; i < wl_nnets; i++) {
++				if (memcmp(wl_nets[i].bssid, bssid, 6) == 0) {
++					dup = (int)i;
++					break;
++				}
++			}
++			if (dup >= 0) {
++				struct wl_net *net = &wl_nets[dup];
++				if (snr > net->snr || (rx_ch == ch && net->ch != ch)) {
++					net->ch = ch;
++					net->snr = snr;
++					net->bint = fr[32] | fr[33] << 8;
++					net->cap = fr[34] | fr[35] << 8;
++					net->ie_len = (uint16_t)(flen - 36 < sizeof(net->ie) ? flen - 36 : sizeof(net->ie));
++					memcpy(net->ie, fr + 36, net->ie_len);
++					if (ssid_ie) {
++						net->ssid_len = ssid_len;
++						bzero(net->ssid, sizeof(net->ssid));
++						memcpy(net->ssid, ssid_ie, ssid_len);
++					}
++				}
++			} else if (wl_nnets < WL_NETS) {
++				struct wl_net *net = &wl_nets[wl_nnets++];
++				nseen++;
++				memcpy(net->bssid, bssid, 6);
++				net->ch = ch;
++				net->snr = snr;
++				net->bint = fr[32] | fr[33] << 8;
++				net->cap = fr[34] | fr[35] << 8;
++				net->ie_len = (uint16_t)(flen - 36 < sizeof(net->ie) ? flen - 36 : sizeof(net->ie));
++				memcpy(net->ie, fr + 36, net->ie_len);
++				net->ssid_len = ssid_len;
++				bzero(net->ssid, sizeof(net->ssid));
++				if (ssid_ie) {
++					memcpy(net->ssid, ssid_ie, ssid_len);
++				}
++				if (!quiet) {
++					printf("SAILFISH WLAN: BSS %02x:%02x:%02x:%02x:%02x:%02x ch %u (rx %u) snr %u \"%s\"\n",
++					    bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5], ch, rx_ch, snr, ssid);
++				}
++			}
+ 			/* Our network: prefer 2.4 GHz (no passive/DFS rules), then the stronger signal. */
+ 			if (!wl_net_up && wl_ssid[0] && strcmp(ssid, wl_ssid) == 0 && rsn &&
+ 			    (!wl_bss.found || (ch <= 14 && wl_bss.ch > 14) || ((ch <= 14) == (wl_bss.ch <= 14) && snr > wl_bss.snr))) {
+@@ -2191,8 +2252,6 @@ scan:
+ 				memcpy(wl_bss.rsn, rsn, wl_bss.rsn_len);
+ 				wl_bss.found = true;
+ 			}
+-			if (!quiet) printf("SAILFISH WLAN: BSS %02x:%02x:%02x:%02x:%02x:%02x ch %u snr %u \"%s\"\n", bssid[0], bssid[1],
+-			    bssid[2], bssid[3], bssid[4], bssid[5], ch, snr, ssid);
+ 		}
+ 	}
+ 	wl_scan_next = 0;
+@@ -2240,7 +2299,6 @@ scan:
+ #define TAG_STA_PS_MODE                 0x6cu
+ #define D_TXFRAG                        0x21800u        /* HTT tx fragment lists, 16 bytes per slot: {paddr, len}, {0, 0} */
+ #define D_TXF                           0x22000u        /* HTT tx frames, 2 KB per slot */
+-#define WL_TXSLOTS                      32u             /* slot = msdu id % 32; the firmware holds at most 31 */
+ 
+ /* EAPOL-Key frame offsets, 802.1X header included. */
+ #define EK_INFO         5
+@@ -2461,22 +2519,38 @@ wl_wait_mgmt(uint8_t fc, uint32_t ms, uint32_t *flen)
+  * TX_COMPL_IND with the msdu id (wl_txc_id).
+  */
+ static uint16_t wl_tx_id;
++static uint32_t wl_last_slot;
+ 
+ static bool
+ wl_htt_tx(const uint8_t *fr, uint32_t len, bool mgmt)
+ {
+-	/* A free slot: wait for completions while 31 frames are out (a lost completion times out). */
+-	for (uint64_t end = wl_ms() + 50; (uint16_t)(wl_tx_id - wl_txc_n) >= WL_TXSLOTS - 1;) {
+-		if (wl_ms() >= end) {
+-			wl_txc_n = wl_tx_id;
++	/* A free slot: wait until the next descriptor slot (or any free slot) is released. */
++	uint32_t slot = 0;
++	bool found = false;
++	for (uint64_t end = wl_ms() + 50; !found;) {
++		for (uint32_t k = 1; k <= WL_TXSLOTS; k++) {
++			uint32_t cand = ((uint32_t)wl_tx_id + k) % WL_TXSLOTS;
++			if (!wl_tx_state[cand].busy) {
++				slot = cand;
++				found = true;
++				break;
++			}
++		}
++		if (found || wl_ms() >= end) {
+ 			break;
+ 		}
+ 		(void)wl_htc_poll(1);
+ 	}
++	if (!found) {
++		printf("SAILFISH WLAN: all TX slots busy\n");
++		return false;
++	}
++	wl_tx_id++;
++	wl_last_slot = slot;
+ 	int postpone = 1;
+ 	(void)PE_parse_boot_argn("sailfishpostpone", &postpone, sizeof(postpone));
+-	uint16_t flags1 = (uint16_t)((mgmt ? 17u : 16u) << 6 | (postpone ? (1u << 11) : 0u)), id = ++wl_tx_id;
+-	uint32_t slot = id % WL_TXSLOTS, fo = D_TXF + 2048 * slot, lo = D_TXFRAG + 16 * slot;
++	uint16_t flags1 = (uint16_t)((mgmt ? 17u : 16u) << 6 | (postpone ? (1u << 11) : 0u));
++	uint32_t fo = D_TXF + 2048 * slot, lo = D_TXFRAG + 16 * slot;
+ 	uint8_t *f = (uint8_t *)(wl_dma + fo), *p = wl_htc_tx_payload(&ce4);
+ 	volatile uint32_t *frag = (volatile uint32_t *)(wl_dma + lo);
+ 	uint32_t pre = ((len < 50 ? len : 50) + 3) & ~3u, pa = WL_DMA_PA + (mgmt ? fo : lo);
+@@ -2485,11 +2559,7 @@ wl_htt_tx(const uint8_t *fr, uint32_t len, bool mgmt)
+ 	frag[1] = len;
+ 	frag[2] = frag[3] = 0;
+ 	p[0] = 1;                                       /* TX_FRM */
+-	uint8_t f0 = (uint8_t)(1u | (mgmt ? 3u : 1u) << 5);   /* MAC header present, type MGMT / NATIVE_WIFI */
+-	if (!mgmt && !wl_net_up) {
+-		f0 |= 0x06u;                                  /* NO_AGGR | NO_ENCRYPT for 4-way EAPOL */
+-	}
+-	p[1] = f0;
++	p[1] = (uint8_t)(1u | (mgmt ? 3u : 1u) << 5);   /* MAC header present, type MGMT / NATIVE_WIFI */
+ 	p[2] = flags1 & 0xff;                           /* vdev 0, ext tid, POSTPONED */
+ 	p[3] = flags1 >> 8;
+ 	p[4] = len & 0xff;
+@@ -2503,17 +2573,28 @@ wl_htt_tx(const uint8_t *fr, uint32_t len, bool mgmt)
+ 	p[14] = p[15] = 0;
+ 	memcpy(p + 16, f, pre);
+ 	wl_txc_id = -1;
+-	return wl_htc_send(&ce4, wl_htt_ep, 16 + pre);
++	wl_tx_state[slot].busy = true;
++	wl_tx_state[slot].mgmt = mgmt;
++	wl_tx_state[slot].status = WL_TX_PENDING;
++	if (!wl_htc_send(&ce4, wl_htt_ep, 16 + pre)) {
++		return false;
++	}
++	return true;
+ }
+ 
+-static bool
+-wl_tx_wait(uint32_t ms)
++static int
++wl_tx_wait_slot(uint32_t slot, uint32_t ms)
+ {
+-	int32_t slot = (int32_t)(wl_tx_id % WL_TXSLOTS);
+-	for (uint64_t end = wl_ms() + ms; wl_ms() < end && wl_txc_id != slot;) {
+-		(void)wl_htc_poll(10);
++	if (slot >= WL_TXSLOTS) {
++		return -1;
++	}
++	for (uint64_t end = wl_ms() + ms; wl_tx_state[slot].busy && wl_ms() < end;) {
++		(void)wl_htc_poll(1);
+ 	}
+-	return wl_txc_id == slot;
++	if (wl_tx_state[slot].busy) {
++		return -1;
++	}
++	return (int)wl_tx_state[slot].status;
+ }
+ 
+ /* 802.11 header to the BSS: A1 BSSID, A2 us, A3 a3. */
+@@ -2602,8 +2683,31 @@ wl_rsn_check(void)
+ 	return ccmp && psk && r[7] == 4 && !(caps & 0x40);     /* CCMP group; no required MFP */
+ }
+ 
+-/* The PTK (KCK, KEK, TK) and the AP's last replay counter, for group rekeys. */
+-static uint8_t wl_ptk[48], wl_replay[8];
++/* The PTK (KCK, KEK, TK), ANonce, and the AP's last replay counter, for rekeys/M3 retries. */
++static uint8_t wl_ptk[48], wl_anonce[32], wl_replay[8];
++
++static bool
++wl_send_m4(const uint8_t replay[8], uint32_t *slot_out)
++{
++	uint8_t r[EK_DATA], mic[20];
++	bzero(r, sizeof(r));
++	r[0] = 1;
++	r[1] = 3;
++	r[3] = EK_DATA - 4;
++	r[4] = 2;
++	r[EK_INFO] = 0x03;                      /* secure | MIC | pairwise | v2 */
++	r[EK_INFO + 1] = 0x0a;
++	memcpy(r + EK_REPLAY, replay, 8);
++	wl_hmac_sha1(wl_ptk, 16, r, sizeof(r), NULL, 0, mic);
++	memcpy(r + EK_MIC, mic, 16);
++	if (!wl_data_tx(wl_bss.bssid, 0x888e, r, sizeof(r))) {
++		return false;
++	}
++	if (slot_out) {
++		*slot_out = wl_last_slot;
++	}
++	return true;
++}
+ 
+ /* GTK KDE in unwrapped key data kd (len bytes): key and id; false if absent. */
+ static bool
+@@ -2625,7 +2729,7 @@ wl_4way(void)
+ {
+ 	static uint8_t e[512], r[EK_DATA + sizeof(wl_rsn)], kd[256];
+ 	uint8_t pmk[32], *ptk = wl_ptk, snonce[32], anonce[32], gtk[16], gtk_id = 0, rsc[8];
+-	bool have_ptk = false, done = false;
++	bool have_ptk = false, m3_ok = false, done = false;
+ 	if (wl_use_pmk) {
+ 		memcpy(pmk, wl_pmk_given, sizeof(pmk));
+ 	} else {
+@@ -2685,26 +2789,39 @@ wl_4way(void)
+ 				printf("SAILFISH WLAN: EAPOL 3/4: MIC or ANonce mismatch (wrong passphrase?)\n");
+ 				continue;
+ 			}
++			m3_ok = true;
++			memcpy(wl_anonce, anonce, 32);
+ 			bool gtk_ok = (info & 0x1000u) && dlen >= 16 && dlen <= sizeof(kd) + 8 && wl_unwrap(ptk + 16, e + EK_DATA, dlen, kd) &&
+ 			    wl_gtk(kd, dlen - 8, gtk, &gtk_id);
++			if (!gtk_ok) {
++				printf("SAILFISH WLAN: EAPOL 3/4 (info %#x): missing GTK\n", info);
++				break;
++			}
+ 			memcpy(rsc, e + EK_RSC, 8);
+ 			memcpy(wl_replay, e + EK_REPLAY, 8);
+-			uint32_t rl = EK_DATA;
+-			bzero(r, rl);
+-			r[0] = 1;
+-			r[1] = 3;
+-			r[3] = EK_DATA - 4;
+-			r[4] = 2;
+-			r[EK_INFO] = 0x03;                      /* secure | MIC | pairwise | v2 */
+-			r[EK_INFO + 1] = 0x0a;
+-			memcpy(r + EK_REPLAY, e + EK_REPLAY, 8);
+-			wl_hmac_sha1(ptk, 16, r, rl, NULL, 0, mic);
+-			memcpy(r + EK_MIC, mic, 16);
+-			bool sent = wl_data_tx(wl_bss.bssid, 0x888e, r, rl) && wl_tx_wait(1000);
+-			printf("SAILFISH WLAN: EAPOL 3/4 (info %#x, GTK %s id %u) -> 4/4 %s (tx status %u)\n", info, gtk_ok ? "ok" : "MISSING",
+-			    gtk_id, sent ? "sent" : "SEND FAILED", wl_txc_status);
+-			done = gtk_ok && wl_install_key(0, 0, ptk + 32, NULL) && wl_install_key(gtk_id, 1, gtk, rsc);
++			uint64_t t4 = wl_ms();
++			uint32_t m4 = 0;
++			if (!wl_send_m4(e + EK_REPLAY, &m4)) {
++				printf("SAILFISH WLAN: EAPOL 3/4 (info %#x, GTK ok id %u) -> 4/4 CE submit FAILED\n", info, gtk_id);
++				break;
++			}
++			int st4 = wl_tx_wait_slot(m4, 200);
++			printf("SAILFISH WLAN: M4 id=%u before keys status=%d\n", m4, st4);
++			if (st4 > 0) {
++				break;
++			}
++			bool pk = wl_install_key(0, 0, ptk + 32, NULL);
++			printf("SAILFISH WLAN: M4 id=%u after PTK busy=%u status=%u\n",
++			    m4, wl_tx_state[m4].busy ? 1u : 0u, wl_tx_state[m4].status);
++			bool gk = pk && wl_install_key(gtk_id, 1, gtk, rsc);
++			if (gk && st4 < 0) {
++				st4 = wl_tx_wait_slot(m4, 500);
++				printf("SAILFISH WLAN: M4 id=%u after GTK status=%d elapsed=%llu ms\n",
++				    m4, st4, (unsigned long long)(wl_ms() - t4));
++			}
++			done = pk && gk && (st4 <= 0);
+ 			if (done) {
++				wl_txc_log_left = 16;
+ 				wl_eapol_len = 0;       /* discard duplicate 3/4 queued before keys installed */
+ 			} else {
+ 				break;
+@@ -2713,7 +2830,7 @@ wl_4way(void)
+ 			printf("SAILFISH WLAN: EAPOL key info %#x ignored\n", info);
+ 		}
+ 	}
+-	wl_auth_fail = have_ptk && !done;               /* msg 1 came, msg 3 never: the AP refused our MIC (wrong key) */
++	wl_auth_fail = have_ptk && !m3_ok && !done;     /* msg 1 came, valid msg 3 never: wrong passphrase / AP aborted */
+ 	bzero(pmk, sizeof(pmk));
+ 	bzero(gtk, sizeof(gtk));
+ 	return done;
+@@ -2737,10 +2854,27 @@ wl_rekey(void)
+ 	if (e[1] != 3 || elen > n || elen < EK_DATA || EK_DATA + dlen > elen) {
+ 		return true;
+ 	}
+-	if (info & 0x8u) {
++	bool is_m1 = (info & 0x1c8u) == 0x88u;
++	bool is_m3 = (info & 0x1c8u) == 0x1c8u;
++	if (is_m1) {
+ 		printf("SAILFISH WLAN: EAPOL pairwise key info %#x while connected (PTK rekey)\n", info);
+ 		return false;
+ 	}
++	if (is_m3) {
++		memcpy(got, e + EK_MIC, 16);
++		bzero(e + EK_MIC, 16);
++		wl_hmac_sha1(wl_ptk, 16, e, elen, NULL, 0, mic);
++		if (memcmp(mic, got, 16) != 0 || memcmp(e + EK_NONCE, wl_anonce, 32) != 0 ||
++		    memcmp(e + EK_REPLAY, wl_replay, 8) < 0) {
++			printf("SAILFISH WLAN: retransmitted M3: MIC/ANonce/replay mismatch\n");
++			return true;
++		}
++		memcpy(wl_replay, e + EK_REPLAY, 8);
++		uint32_t m4 = 0;
++		bool sent = wl_send_m4(e + EK_REPLAY, &m4);
++		printf("SAILFISH WLAN: retransmitted M3 -> resent M4 id=%u %s\n", m4, sent ? "ok" : "SEND FAILED");
++		return true;
++	}
+ 	if ((info & 0x13c0u) != 0x1380u) {              /* group msg 1: encrypted data, secure, MIC, ack */
+ 		printf("SAILFISH WLAN: EAPOL key info %#x ignored\n", info);
+ 		return true;
+@@ -3175,6 +3309,20 @@ wl_link_changed(bool up, bool involuntary)
+ 	uint16_t snr = up ? (uint16_t)wl_bss.snr : 0, noise = (uint16_t)WL_NOISE_DBM;
+ 	uint32_t reason = involuntary ? 4 : 0;
+ 	wl_net_up = up;
++	if (!up) {
++		mbuf_t dropq[WL_IFQ];
++		uint32_t ndrop = 0;
++		lck_mtx_lock(wl_ifq_lock);
++		while (wl_ifq_count && ndrop < WL_IFQ) {
++			dropq[ndrop++] = wl_ifq[wl_ifq_head];
++			wl_ifq_head = (wl_ifq_head + 1) % WL_IFQ;
++			wl_ifq_count--;
++		}
++		lck_mtx_unlock(wl_ifq_lock);
++		for (uint32_t i = 0; i < ndrop; i++) {
++			mbuf_freem(dropq[i]);
++		}
++	}
+ 	sailfish_wlan_iokit_link(up);
+ 	ev[0] = !up;
+ 	memcpy(ev + 4, &rssi, 4);
+@@ -3332,7 +3480,7 @@ wl_run(void)
+ 		if (m) {
+ 			size_t len = mbuf_pkthdr_len(m);
+ 			if (len > ETHER_HDR_LEN && len <= sizeof(fr) && mbuf_copydata(m, 0, len, fr) == 0) {
+-				if (wl_data_tx(fr, (uint16_t)(fr[12] << 8 | fr[13]), fr + ETHER_HDR_LEN, (uint32_t)(len - ETHER_HDR_LEN))) {
++				if (wl_net_up && wl_data_tx(fr, (uint16_t)(fr[12] << 8 | fr[13]), fr + ETHER_HDR_LEN, (uint32_t)(len - ETHER_HDR_LEN))) {
+ 					tx++;
+ 				} else {
+ 					txdrop++;
+@@ -3425,6 +3573,17 @@ wl_leave(void)
+ 	if (!wl_wmi_event(WMI_VDEV_STOPPED_EVTID, 1000)) {
+ 		printf("SAILFISH WLAN: vdev stop: no event\n");
+ 	}
++	for (int i = 0; i < 10; i++) {
++		(void)wl_htc_poll(10);
++	}
++	for (uint32_t s = 0; s < WL_TXSLOTS; s++) {
++		if (wl_tx_state[s].busy) {
++			printf("SAILFISH WLAN: leave cleared busy slot %u (mgmt=%u)\n",
++			    s, wl_tx_state[s].mgmt ? 1u : 0u);
++			wl_tx_state[s].busy = false;
++			wl_tx_state[s].status = 0;
++		}
++	}
+ }
+ 
+ /* Join wl_bss: vdev start, peer, auth, assoc, 4-way handshake, peer authorized. */
+@@ -3433,6 +3592,7 @@ wl_join(void)
+ {
+ 	uint32_t ch = wl_bss.ch, freq = ch <= 14 ? 2407 + 5 * ch : 5000 + 5 * ch, nr;
+ 	bool g = ch <= 14;
++	wl_auth_fail = false;
+ 	printf("SAILFISH WLAN: joining \"%s\" (%02x:%02x:%02x:%02x:%02x:%02x): ch %u (%u MHz) snr %u cap %#x\n",
+ 	    wl_ssid, wl_bss.bssid[0], wl_bss.bssid[1], wl_bss.bssid[2], wl_bss.bssid[3], wl_bss.bssid[4],
+ 	    wl_bss.bssid[5], ch, freq, wl_bss.snr, wl_bss.cap);
