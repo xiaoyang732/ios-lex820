@@ -1,0 +1,88 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 549ce34..d98983c 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -1366,6 +1366,9 @@ wl_stage2(void)
+ 		return false;
+ 	}
+ 	uint32_t board = (param & 0xff) ? 0 : (param >> 8) & 0xffff, bd_addr = 0;
++	if (!board) {
++		board = 0x05;                   /* LEX820: bdwlan30.b05 fixes 2.4 GHz TX ACK */
++	}
+ 	uint32_t bdf_ov = 0;
+ 	if (PE_parse_boot_argn("sailfishbdf", &bdf_ov, sizeof(bdf_ov)) && bdf_ov) {
+ 		board = bdf_ov;
+@@ -1701,6 +1704,10 @@ wl_htc_poll(uint32_t ms)
+ 				if (nm && 12 + 2 * nm <= 8 + len) {
+ 					wl_txc_id = f[10 + 2 * nm] | f[11 + 2 * nm] << 8;     /* the last one */
+ 				}
++				if (!wl_net_up) {
++					printf("SAILFISH WLAN: data txc nm=%u status=%u id=%d n=%u\n",
++					    nm, wl_txc_status, wl_txc_id, wl_txc_n);
++				}
+ 			}
+ 			wl_msg_len = len - tl;
+ 			wl_msg_eid = eid;
+@@ -2466,7 +2473,9 @@ wl_htt_tx(const uint8_t *fr, uint32_t len, bool mgmt)
+ 		}
+ 		(void)wl_htc_poll(1);
+ 	}
+-	uint16_t flags1 = (uint16_t)((mgmt ? 17u : 16u) << 6 | 1u << 11), id = ++wl_tx_id;
++	int postpone = 1;
++	(void)PE_parse_boot_argn("sailfishpostpone", &postpone, sizeof(postpone));
++	uint16_t flags1 = (uint16_t)((mgmt ? 17u : 16u) << 6 | (postpone ? (1u << 11) : 0u)), id = ++wl_tx_id;
+ 	uint32_t slot = id % WL_TXSLOTS, fo = D_TXF + 2048 * slot, lo = D_TXFRAG + 16 * slot;
+ 	uint8_t *f = (uint8_t *)(wl_dma + fo), *p = wl_htc_tx_payload(&ce4);
+ 	volatile uint32_t *frag = (volatile uint32_t *)(wl_dma + lo);
+@@ -2476,7 +2485,11 @@ wl_htt_tx(const uint8_t *fr, uint32_t len, bool mgmt)
+ 	frag[1] = len;
+ 	frag[2] = frag[3] = 0;
+ 	p[0] = 1;                                       /* TX_FRM */
+-	p[1] = (uint8_t)(1u | (mgmt ? 3u : 1u) << 5);   /* MAC header present, type MGMT / NATIVE_WIFI */
++	uint8_t f0 = (uint8_t)(1u | (mgmt ? 3u : 1u) << 5);   /* MAC header present, type MGMT / NATIVE_WIFI */
++	if (!mgmt && !wl_net_up) {
++		f0 |= 0x06u;                                  /* NO_AGGR | NO_ENCRYPT for 4-way EAPOL */
++	}
++	p[1] = f0;
+ 	p[2] = flags1 & 0xff;                           /* vdev 0, ext tid, POSTPONED */
+ 	p[3] = flags1 >> 8;
+ 	p[4] = len & 0xff;
+@@ -2691,7 +2704,9 @@ wl_4way(void)
+ 			printf("SAILFISH WLAN: EAPOL 3/4 (info %#x, GTK %s id %u) -> 4/4 %s (tx status %u)\n", info, gtk_ok ? "ok" : "MISSING",
+ 			    gtk_id, sent ? "sent" : "SEND FAILED", wl_txc_status);
+ 			done = gtk_ok && wl_install_key(0, 0, ptk + 32, NULL) && wl_install_key(gtk_id, 1, gtk, rsc);
+-			if (!done) {
++			if (done) {
++				wl_eapol_len = 0;       /* discard duplicate 3/4 queued before keys installed */
++			} else {
+ 				break;
+ 			}
+ 		} else {
+@@ -3540,7 +3555,9 @@ retry:
+ 	wl_put_mac(w, wl_bss.bssid);
+ 	w[3] = 1;                                       /* new assoc */
+ 	w[4] = aid;
+-	w[5] = 0x1u | 0x4u;                             /* AUTH, NEED_PTK_4_WAY */
++	int ptk4 = 1;
++	(void)PE_parse_boot_argn("sailfishptk4", &ptk4, sizeof(ptk4));
++	w[5] = 0x1u | (ptk4 ? 0x4u : 0u);               /* AUTH, optional NEED_PTK_4_WAY */
+ 	w[6] = wl_bss.cap;
+ 	w[7] = 10;
+ 	w[12] = 1;                                      /* nss */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 5ca2e73..bc446dc 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -288,10 +288,9 @@ AppleARMBacklight::apply(uint32_t level)
+ 	IODelay(1000);
+ 	ok = ok && sweet_pmic_write(0x3d9u, 0x47, 0x00);
+ 	if (level == 0) {
+-		ok = ok && sweet_pmic_write(0x3d8u, 0x46, 0x00);
++		ok = ok && sweet_pmic_write(0x3d9u, 0x46, 0x00);
+ 	} else if (!fKnown || fLevel == 0) {
+-		ok = ok && sweet_pmic_write(0x3d9u, 0x46, 0x30) &&
+-		    sweet_pmic_write(0x3d8u, 0x46, 0x80);
++		ok = ok && sweet_pmic_write(0x3d9u, 0x46, 0x30);
+ 	}
+ 	if (!ok || !fKnown) {
+ 		IOLog("SWEET BL: WLED4 level %u (12b=%u) %s\n", level, w, ok ? "set" : "FAILED");
