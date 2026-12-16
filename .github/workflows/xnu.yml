@@ -15,6 +15,9 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      runner:
+        description: GitHub runner label (macos-15-intel / macos-15 / macos-26)
+        default: macos-15-intel
   push:
     branches: [main]
     paths:
@@ -34,8 +37,8 @@ env:
 
 jobs:
   build:
-    # macos-14 was retired Nov 2026; macos-15 uses Xcode 16+ (IORPC.kernelContent patched via 0185)
-    runs-on: macos-15
+    # macos-14 was retired Nov 2026; default to macos-15-intel to avoid arm64 queue timeouts (Xcode 16+)
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
