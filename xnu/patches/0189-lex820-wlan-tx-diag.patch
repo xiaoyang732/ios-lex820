@@ -1,0 +1,68 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index c279a3f..59013e1 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -1355,6 +1355,10 @@ wl_stage2(void)
+ 		return false;
+ 	}
+ 	uint32_t board = (param & 0xff) ? 0 : (param >> 8) & 0xffff, bd_addr = 0;
++	uint32_t bdf_ov = 0;
++	if (PE_parse_boot_argn("sailfishbdf", &bdf_ov, sizeof(bdf_ov)) && bdf_ov) {
++		board = bdf_ov;
++	}
+ 	char bd_name[16];
+ 	snprintf(bd_name, sizeof(bd_name), board ? "WLAN-BDF-%02x" : "WLAN-BDF", board & 0xff);
+ 	const uint8_t *bd = wl_blob(bd_name, &bd_len);
+@@ -1638,6 +1642,15 @@ wl_htc_poll(uint32_t ms)
+ 			}
+ 			if (eid == wl_htt_ep && len - tl >= 1 && f[8] == 14) {     /* MGMT_TX_COMPLETION */
+ 				wl_txc_n++;
++				if (len - tl >= 12) {
++					uint32_t mid = (uint32_t)f[12] | ((uint32_t)f[13] << 8) |
++					    ((uint32_t)f[14] << 16) | ((uint32_t)f[15] << 24);
++					uint32_t mst = (uint32_t)f[16] | ((uint32_t)f[17] << 8) |
++					    ((uint32_t)f[18] << 16) | ((uint32_t)f[19] << 24);
++					wl_txc_id = (int32_t)mid;
++					wl_txc_status = mst;
++					printf("SAILFISH WLAN: mgmt txc id %u status %u\n", mid, mst);
++				}
+ 			}
+ 			if (eid == wl_htt_ep && len - tl >= 8 && f[8] == 18) {
+ 				/*
+@@ -2399,11 +2412,22 @@ wl_wait_mgmt(uint8_t fc, uint32_t ms, uint32_t *flen)
+ 		uint32_t ev = le32(wl_msg) & 0xffffffu;
+ 		if (ev != WMI_MGMT_RX_EVTID) {
+ 			if (wl_noisy(ev)) {
+-				printf("SAILFISH WLAN: WMI event %#x (%u bytes)\n", ev, wl_msg_len);
++				uint32_t w0 = wl_msg_len >= 8 ? le32(&wl_msg[4]) : 0;
++				uint32_t w1 = wl_msg_len >= 12 ? le32(&wl_msg[8]) : 0;
++				uint32_t w2 = wl_msg_len >= 16 ? le32(&wl_msg[12]) : 0;
++				uint32_t w3 = wl_msg_len >= 20 ? le32(&wl_msg[16]) : 0;
++				printf("SAILFISH WLAN: WMI event %#x (%u bytes): %08x %08x %08x %08x\n",
++				    ev, wl_msg_len, w0, w1, w2, w3);
+ 			}
+ 			continue;
+ 		}
+ 		const uint8_t *fr = wl_mgmt_frame(flen);
++		if (fr && *flen >= 24 && fr[0] != 0x80 && fr[0] != 0x50) {
++			printf("SAILFISH WLAN: mgmt rx fc=%#02x len=%u da=%02x:%02x:%02x:%02x:%02x:%02x sa=%02x:%02x:%02x:%02x:%02x:%02x\n",
++			    fr[0], *flen,
++			    fr[4], fr[5], fr[6], fr[7], fr[8], fr[9],
++			    fr[10], fr[11], fr[12], fr[13], fr[14], fr[15]);
++		}
+ 		if (fr && fr[0] == fc && memcmp(fr + 4, wl_mac, 6) == 0 && memcmp(fr + 10, wl_bss.bssid, 6) == 0) {
+ 			return fr;
+ 		}
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 79eb530..b48606b 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -224,7 +224,7 @@ static int gpu_chan;
+ static vm_offset_t mmcc;        /* MMSS clock controller, for the gfx3d clock */
+ 
+ static int g_level, g_dbg; /* boot-args sweetgpu / sweetgpudbg */
+-static int g_nogpmu, g_notsb, g_notrustrd, g_vset_mv = 745;
++static int g_nogpmu, g_notsb, g_notrustrd = 1, g_vset_mv = 745;
+ 
+ static void
+ gpu_sleep(unsigned secs)
