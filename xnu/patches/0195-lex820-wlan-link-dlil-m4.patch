@@ -1,0 +1,512 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 65c5ef3..a2e9563 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -42,6 +42,12 @@
+ #include <net/route.h>
+ #include <kern/locks.h>
+ #include <netinet/in.h>
++#ifndef IFNET_LQM_THRESH_GOOD
++#define IFNET_LQM_THRESH_GOOD   100
++#endif
++#ifndef IFNET_LQM_THRESH_OFF
++#define IFNET_LQM_THRESH_OFF    (-2)
++#endif
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+@@ -1504,7 +1510,13 @@ extern void sailfish_wlan_iokit_input(mbuf_t m);
+ extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t len);  /* Apple80211 event for wifid */
+ extern void sailfish_wlan_iokit_stats(uint32_t *out_cb, uint32_t *in_cb);
+ void sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd, int ret);
++extern void sailfish_wlan_netif_stats(uint32_t *rx_ok, uint32_t *rx_err, int32_t *rx_last_err,
++    uint32_t *ev_n, int32_t *ev_last_err, uint32_t *tx_if_n);
++void sailfish_wlan_set_lqm(bool up);
+ static lck_mtx_t *wl_ifq_lock, *wl_a80211_lock;
++static uint64_t wl_conn_ms;
++static uint32_t wl_short_drops;
++static uint32_t wl_last_disc_reason;
+ #define A80211_EV_POWER_CHANGED 1
+ #define A80211_EV_SSID_CHANGED  2
+ #define A80211_EV_BSSID_CHANGED 3
+@@ -2680,8 +2692,14 @@ wl_htt_tx(const uint8_t *fr, uint32_t len, bool mgmt)
+ 	frag[0] = WL_DMA_PA + fo;
+ 	frag[1] = len;
+ 	frag[2] = frag[3] = 0;
++	int m4_noenc = 1;
++	(void)PE_parse_boot_argn("sailfishm4noencrypt", &m4_noenc, sizeof(m4_noenc));
+ 	p[0] = 1;                                       /* TX_FRM */
+-	p[1] = (uint8_t)(1u | (mgmt ? 3u : 1u) << 5);   /* MAC header present, type MGMT / NATIVE_WIFI */
++	uint8_t f0 = (uint8_t)(1u | (mgmt ? 3u : 1u) << 5);   /* MAC header present, type MGMT / NATIVE_WIFI */
++	if (!mgmt && !wl_net_up && m4_noenc) {
++		f0 |= 0x04u;                                  /* NO_ENCRYPT for pre-key 4-way EAPOL */
++	}
++	p[1] = f0;
+ 	p[2] = flags1 & 0xff;                           /* vdev 0, ext tid, POSTPONED */
+ 	p[3] = flags1 >> 8;
+ 	p[4] = len & 0xff;
+@@ -2699,6 +2717,8 @@ wl_htt_tx(const uint8_t *fr, uint32_t len, bool mgmt)
+ 	wl_tx_state[slot].mgmt = mgmt;
+ 	wl_tx_state[slot].status = WL_TX_PENDING;
+ 	if (!wl_htc_send(&ce4, wl_htt_ep, 16 + pre)) {
++		wl_tx_state[slot].busy = false;
++		wl_tx_state[slot].status = 0;
+ 		return false;
+ 	}
+ 	return true;
+@@ -2941,10 +2961,9 @@ wl_4way(void)
+ 				printf("SAILFISH WLAN: M4 id=%u after GTK status=%d elapsed=%llu ms\n",
+ 				    m4, st4, (unsigned long long)(wl_ms() - t4));
+ 			}
+-			done = pk && gk && (st4 <= 0);
++			done = pk && gk && (st4 == 0);
+ 			if (done) {
+ 				wl_txc_log_left = 16;
+-				wl_eapol_len = 0;       /* discard duplicate 3/4 queued before keys installed */
+ 			} else {
+ 				break;
+ 			}
+@@ -3084,6 +3103,26 @@ sailfish_wlan_output(mbuf_t m)
+ 	wl_kick();
+ }
+ 
++void
++sailfish_wlan_set_lqm(bool up)
++{
++	int lqm_fix = 1;
++	(void)PE_parse_boot_argn("sailfishlqmfix", &lqm_fix, sizeof(lqm_fix));
++	ifnet_t ifp = NULL;
++	if (ifnet_find_by_name("en0", &ifp) != 0 || !ifp) {
++		return;
++	}
++	int before = ifnet_link_quality(ifp);
++	errno_t rc = 0;
++	if (lqm_fix) {
++		rc = ifnet_set_link_quality(ifp, up ? IFNET_LQM_THRESH_GOOD : IFNET_LQM_THRESH_OFF);
++	}
++	int after = ifnet_link_quality(ifp);
++	ifnet_release(ifp);
++	printf("SAILFISH WLAN: LQM %s: %d -> %d (rc=%d fix=%d)\n",
++	    up ? "up" : "down", before, after, (int)rc, lqm_fix);
++}
++
+ void
+ sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd, int ret)
+ {
+@@ -3092,29 +3131,42 @@ sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd,
+ 		printf("SAILFISH WLAN: IFSTATE %s: no en0\n", tag ? tag : "?");
+ 		return;
+ 	}
++	uint32_t idx = ifnet_index(ifp);
+ 	uint16_t fl = ifnet_flags(ifp);
+ 	uint32_t efl = ifnet_eflags(ifp);
++	uint32_t cap = ifnet_capabilities_supported(ifp);
++	uint32_t capen = ifnet_capabilities_enabled(ifp);
++	int lqm = ifnet_link_quality(ifp);
+ 	struct ifnet_stats_param sp;
+ 	bzero(&sp, sizeof(sp));
+-	(void)ifnet_stat(ifp, &sp);
++	errno_t statrc = ifnet_stat(ifp, &sp);
+ 	uint8_t ip4[4] = { 0 };
++	uint32_t n_v4 = 0, n_v6 = 0;
+ 	ifaddr_t *addrs = NULL;
+ 	if (ifnet_get_address_list(ifp, &addrs) == 0 && addrs) {
+ 		for (int i = 0; addrs[i] != NULL; i++) {
+ 			struct sockaddr_storage ss;
+ 			bzero(&ss, sizeof(ss));
+-			if (ifaddr_address(addrs[i], (struct sockaddr *)&ss, sizeof(ss)) == 0 && ss.ss_family == AF_INET) {
+-				struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+-				memcpy(ip4, &sin->sin_addr, 4);
+-				break;
++			if (ifaddr_address(addrs[i], (struct sockaddr *)&ss, sizeof(ss)) == 0) {
++				if (ss.ss_family == AF_INET) {
++					if (n_v4 == 0) {
++						struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
++						memcpy(ip4, &sin->sin_addr, 4);
++					}
++					n_v4++;
++				} else if (ss.ss_family == AF_INET6) {
++					n_v6++;
++				}
+ 			}
+ 		}
+ 		ifnet_free_address_list(addrs);
+ 	}
+ 	ifnet_release(ifp);
+-	printf("SAILFISH WLAN: IFSTATE %s proc=%s cmd=%#lx ret=%d flags=%#x(UP=%u RUN=%u) eflags=%#x ip=%u.%u.%u.%u opkts=%llu ipkts=%llu oerr=%llu ierr=%llu\n",
+-	    tag ? tag : "?", proc ? proc : "-", cmd, ret, (unsigned)fl, (fl & IFF_UP) ? 1u : 0u, (fl & IFF_RUNNING) ? 1u : 0u,
+-	    efl, ip4[0], ip4[1], ip4[2], ip4[3], (unsigned long long)sp.packets_out, (unsigned long long)sp.packets_in,
++	printf("SAILFISH WLAN: IFSTATE %s idx=%u proc=%s cmd=%#lx ret=%d flags=%#x(UP=%u RUN=%u) eflags=%#x cap=%#x/%#x lqm=%d ip=%u.%u.%u.%u v4=%u v6=%u src=%d opkts=%llu ipkts=%llu ob=%llu ib=%llu oerr=%llu ierr=%llu\n",
++	    tag ? tag : "?", idx, proc ? proc : "-", cmd, ret, (unsigned)fl, (fl & IFF_UP) ? 1u : 0u,
++	    (fl & IFF_RUNNING) ? 1u : 0u, efl, cap, capen, lqm, ip4[0], ip4[1], ip4[2], ip4[3], n_v4, n_v6,
++	    (int)statrc, (unsigned long long)sp.packets_out, (unsigned long long)sp.packets_in,
++	    (unsigned long long)sp.bytes_out, (unsigned long long)sp.bytes_in,
+ 	    (unsigned long long)sp.errors_out, (unsigned long long)sp.errors_in);
+ }
+ 
+@@ -3153,6 +3205,8 @@ sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd,
+ #define A80211_ASSOCIATE_RESULT 21
+ #define A80211_DISASSOCIATE     22
+ #define A80211_AUTH_TYPE        2
++#define A80211_RATE             8
++#define A80211_COUNTRY_CODE     51
+ #define A80211_HARDWARE_VERSION 44
+ #define A80211_SUP_CHANNELS     27
+ #define A80211_DRIVER_VERSION   43
+@@ -3265,6 +3319,9 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 			wl_kick();
+ 			err = 0;
+ 			break;
++		case A80211_COUNTRY_CODE:
++			err = 0;
++			break;
+ 		case A80211_POWER:                      /* {version, radios, state[4]} */
+ 			if (*len < 24 || (err = copyin(data, w, 24)) != 0) {
+ 				err = err ? err : EINVAL;
+@@ -3355,6 +3412,28 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 			}
+ 			n = 8 + 12 * WL_NCHAN;
+ 			break;
++		case A80211_RATE:
++			if (!up) {
++				err = ENXIO;
++			} else if (*len >= 24) {
++				w[1] = 1;
++				w[2] = 54;
++				n = 24;
++				err = 0;
++			} else {
++				*val = 54;
++				err = 0;
++			}
++			break;
++		case A80211_COUNTRY_CODE:
++			if (*len == 3) {
++				memcpy(b, "US", 3);
++				n = 3;
++			} else {
++				strlcpy((char *)(w + 1), "US", 4);
++				n = 8;
++			}
++			break;
+ 		case A80211_DRIVER_VERSION:             /* the text alone, 256 bytes */
+ 		case A80211_HARDWARE_VERSION:
+ 			bzero(b, 256);
+@@ -3407,8 +3486,14 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 	    type == 13 || type == 16 || type == 18 || type == 20 || type == 21 || type == 22 ||
+ 	    type == 51 || type == 103 || type == 346 || type == 387 || type == 390;
+ 	uint8_t lim = important ? 6 : 2;
+-	if (seen[up ? 1 : 0][set ? 1 : 0][type & 0x1ff] < lim && type != A80211_SCAN_RESULT) {
+-		seen[up ? 1 : 0][set ? 1 : 0][type & 0x1ff]++;
++	static uint32_t non_wifid_seen;
++	bool is_non_wifid = proc && strcmp(proc, "wifid") != 0 && non_wifid_seen < 80;
++	if ((is_non_wifid || seen[up ? 1 : 0][set ? 1 : 0][type & 0x1ff] < lim) && type != A80211_SCAN_RESULT) {
++		if (is_non_wifid) {
++			non_wifid_seen++;
++		} else {
++			seen[up ? 1 : 0][set ? 1 : 0][type & 0x1ff]++;
++		}
+ 		printf("SAILFISH 80211: %s %u (%s up=%u) val %d len %u -> %d\n",
+ 		    set ? "set" : "get", type, proc ? proc : "?", up ? 1u : 0u, *val, *len, err);
+ 	}
+@@ -3526,7 +3611,11 @@ wl_link_changed(bool up, bool involuntary)
+ 	uint8_t ev[32] = { 0 };
+ 	int32_t rssi = up ? (int)wl_bss.snr + WL_NOISE_DBM : 0;
+ 	uint16_t snr = up ? (uint16_t)wl_bss.snr : 0, noise = (uint16_t)WL_NOISE_DBM;
+-	uint32_t reason = involuntary ? 4 : 0;
++	uint32_t reason = involuntary ? (wl_last_disc_reason ? wl_last_disc_reason : 4u) : 0u;
++	if (up) {
++		wl_conn_ms = wl_ms();
++		wl_last_disc_reason = 0;
++	}
+ 	mbuf_t dropq[WL_IFQ];
+ 	uint32_t ndrop = 0;
+ 	lck_mtx_lock(wl_ifq_lock);
+@@ -3559,9 +3648,24 @@ wl_link_changed(bool up, bool involuntary)
+ static void
+ wl_rejoin(const char *why)
+ {
+-	printf("SAILFISH WLAN: connection lost (%s), rejoining\n", why);
++	printf("SAILFISH WLAN: connection lost (%s), rejoining (short=%u)\n", why, wl_short_drops);
+ 	wl_link_changed(false, true);
+ 	sweet_log_kick();
++	if (wl_short_drops > 0) {
++		uint32_t wait_ms = 1000u << (wl_short_drops > 4 ? 4 : wl_short_drops - 1);
++		if (wait_ms > 15000u) {
++			wait_ms = 15000u;
++		}
++		printf("SAILFISH WLAN: rejoin short-drop backoff %u ms\n", wait_ms);
++		for (uint32_t t = 0; t < wait_ms && !wl_req.join && !wl_req.leave && !wl_req.power_set; t += 100) {
++			wl_msleep(100);
++		}
++		if (wl_req.join || wl_req.leave || wl_req.power_set) {
++			printf("SAILFISH WLAN: rejoin stopped during backoff: wifid request\n");
++			wl_leave();
++			return;
++		}
++	}
+ 	/* ponytail: same BSS and channel; an AP that moved channel needs a rescan here. */
+ 	for (uint32_t ms = 1000; wl_link("rejoin"); ms = ms < 16000 ? 2 * ms : 30000) {
+ 		wl_leave();
+@@ -3695,11 +3799,18 @@ wl_run(void)
+ 			    wl_htt_rx - rx0, wl_irqs, (uint16_t)(wl_tx_id - wl_txc_n), qcur, rd(wl_bar, Q_FW_IND),
+ 			    rd(wl_dbi, 0x728) & 0x3fu, rd(wl_dbi, DBI_LINK_STATUS) >> 16, wl_temp() / 10, (wl_temp() % 10 + 10) % 10,
+ 			    wl_temp_max_id / 16, wl_temp_max_id % 16);
++			if (up_now && wl_conn_ms && wl_ms() - wl_conn_ms >= 15000u) {
++				wl_short_drops = 0;
++			}
++			uint32_t n_rx_ok = 0, n_rx_err = 0, n_ev = 0, n_tx_if = 0;
++			int32_t n_rx_rc = 0, n_ev_rc = 0;
++			sailfish_wlan_netif_stats(&n_rx_ok, &n_rx_err, &n_rx_rc, &n_ev, &n_ev_rc, &n_tx_if);
+ 			sailfish_wlan_log_ifstate("10s", NULL, 0, 0);
+-			printf("SAILFISH WLAN: diag: up=%u cur=%u cb_out=%u cb_in=%u out(%u/%u/%u/%u/%u/hi=%u) rx(up=%u/snap=%u/no=%u/v4=%u/v6=%u/arp=%u/oth=%u/iok=%u/mem=%u) a80211(ok=%u/err=%u/sc=%u/sm=%u)\n",
++			printf("SAILFISH WLAN: diag: up=%u cur=%u cb_out=%u cb_in=%u out(%u/%u/%u/%u/%u/hi=%u) rx(up=%u/snap=%u/no=%u/v4=%u/v6=%u/arp=%u/oth=%u/iok=%u/mem=%u) netif(rxok=%u/rxerr=%u/rc=%d/ev=%u/evrc=%d/txif=%u) a80211(ok=%u/err=%u/sc=%u/sm=%u)\n",
+ 			    up_now ? 1u : 0u, cur_now ? 1u : 0u, cb_out, cb_in,
+ 			    oc, oq, od, of, ofl, ohi,
+ 			    wl_rx_up, wl_rx_snap, wl_rx_nosnap, wl_rx_ipv4, wl_rx_ipv6, wl_rx_arp, wl_rx_other, wl_rx_to_iokit, wl_rx_nomem,
++			    n_rx_ok, n_rx_err, (int)n_rx_rc, n_ev, (int)n_ev_rc, n_tx_if,
+ 			    wl_a80211_cur_ok, wl_a80211_cur_err, wl_scan_cached, wl_a80211_scan_match);
+ 		}
+ 		mbuf_t m = NULL;
+@@ -3754,8 +3865,24 @@ wl_run(void)
+ 				bmiss_rx = wl_htt_rx;
+ 			} else if (fr && flen >= 26 && (fr[0] == 0xc0 || fr[0] == 0xa0) && memcmp(fr + 10, wl_bss.bssid, 6) == 0 &&
+ 			    ((fr[4] & 1) || memcmp(fr + 4, wl_mac, 6) == 0)) {
+-				printf("SAILFISH WLAN: %s from the AP, reason %u\n", fr[0] == 0xc0 ? "deauth" : "disassoc", fr[24] | fr[25] << 8);
+-				lost = fr[0] == 0xc0 ? "deauth" : "disassoc";
++				uint32_t seq = ((uint32_t)fr[22] | ((uint32_t)fr[23] << 8)) >> 4;
++				uint32_t retry = (fr[1] & 0x08u) ? 1u : 0u;
++				uint32_t rsn = (uint32_t)fr[24] | ((uint32_t)fr[25] << 8);
++				uint64_t age = wl_conn_ms ? wl_ms() - wl_conn_ms : 0;
++				printf("SAILFISH WLAN: %s from the AP, reason %u seq=%u retry=%u age=%llu da=%02x:%02x:%02x:%02x:%02x:%02x sa=%02x:%02x:%02x:%02x:%02x:%02x bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
++				    fr[0] == 0xc0 ? "deauth" : "disassoc", rsn, seq, retry, (unsigned long long)age,
++				    fr[4], fr[5], fr[6], fr[7], fr[8], fr[9],
++				    fr[10], fr[11], fr[12], fr[13], fr[14], fr[15],
++				    fr[16], fr[17], fr[18], fr[19], fr[20], fr[21]);
++				if (memcmp(fr + 16, wl_bss.bssid, 6) != 0) {
++					printf("SAILFISH WLAN: ignored %s (BSSID mismatch)\n", fr[0] == 0xc0 ? "deauth" : "disassoc");
++				} else {
++					wl_last_disc_reason = rsn;
++					if (age < 10000u) {
++						wl_short_drops++;
++					}
++					lost = fr[0] == 0xc0 ? "deauth" : "disassoc";
++				}
+ 			}
+ 			if (wl_noisy(ev) && events++ < 50) {
+ 				printf("SAILFISH WLAN: WMI event %#x (%u bytes): %08x %08x %08x %08x\n", ev, wl_msg_len,
+@@ -4044,6 +4171,9 @@ wl_requests(void)
+ 	q = wl_req;
+ 	bzero(&wl_req, sizeof(wl_req));
+ 	lck_mtx_unlock(wl_ifq_lock);
++	if (q.join || q.leave || q.power_set) {
++		wl_short_drops = 0;
++	}
+ 	if (q.power_set && q.power_on != wl_power) {
+ 		/* ponytail: the radio stays powered; off only leaves and refuses scans and joins */
+ 		wl_power = q.power_on;
+diff --git a/iokit/IOKit/network/IONetworkInterface.cpp b/iokit/IOKit/network/IONetworkInterface.cpp
+index ea1e85d..19a16ca 100644
+--- a/iokit/IOKit/network/IONetworkInterface.cpp
++++ b/iokit/IOKit/network/IONetworkInterface.cpp
+@@ -64,6 +64,54 @@ extern "C" {
+ 
+ #include "TargetConditionals.h"
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++static uint32_t gSweetNetifRxOk, gSweetNetifRxErr, gSweetNetifEvN, gSweetNetifTxN;
++static int32_t gSweetNetifRxLastErr, gSweetNetifEvLastErr;
++
++extern "C" void
++sailfish_wlan_netif_stats(uint32_t *rx_ok, uint32_t *rx_err, int32_t *rx_last_err,
++    uint32_t *ev_n, int32_t *ev_last_err, uint32_t *tx_if_n)
++{
++    if (rx_ok) {
++        *rx_ok = __atomic_load_n(&gSweetNetifRxOk, __ATOMIC_RELAXED);
++    }
++    if (rx_err) {
++        *rx_err = __atomic_load_n(&gSweetNetifRxErr, __ATOMIC_RELAXED);
++    }
++    if (rx_last_err) {
++        *rx_last_err = __atomic_load_n(&gSweetNetifRxLastErr, __ATOMIC_RELAXED);
++    }
++    if (ev_n) {
++        *ev_n = __atomic_load_n(&gSweetNetifEvN, __ATOMIC_RELAXED);
++    }
++    if (ev_last_err) {
++        *ev_last_err = __atomic_load_n(&gSweetNetifEvLastErr, __ATOMIC_RELAXED);
++    }
++    if (tx_if_n) {
++        *tx_if_n = __atomic_load_n(&gSweetNetifTxN, __ATOMIC_RELAXED);
++    }
++}
++
++static inline bool
++sweet_streq(const char *a, const char *b)
++{
++    if (!a || !b) {
++        return false;
++    }
++    while (*a && *b && *a == *b) {
++        a++;
++        b++;
++    }
++    return *a == *b;
++}
++
++static inline bool
++sweet_is_en0(ifnet_t ifp)
++{
++    return ifp != NULL && sweet_streq(ifnet_name(ifp), "en") && ifnet_unit(ifp) == 0;
++}
++#endif
++
+ //------------------------------------------------------------------------------
+ 
+ #define super IOService
+@@ -813,7 +861,25 @@ void IONetworkInterface::pushInputPacket( mbuf_t packet, uint32_t length )
+     inputDeltas.errors_out   = _inputDeltas.errors_out;
+     inputDeltas.collisions   = _inputDeltas.collisions;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++    errno_t _rc = ifnet_input_extended(_backingIfnet, packet, packet, &inputDeltas);
++    if (sweet_is_en0(_backingIfnet)) {
++        if (_rc == 0) {
++            uint32_t _ok = __atomic_add_fetch(&gSweetNetifRxOk, 1u, __ATOMIC_RELAXED);
++            if (_ok <= 8) {
++                IOLog("SAILFISH NETIF: rx ok #%u len=%u\n", _ok, (unsigned)length);
++            }
++        } else {
++            __atomic_store_n(&gSweetNetifRxLastErr, (int32_t)_rc, __ATOMIC_RELAXED);
++            uint32_t _errn = __atomic_add_fetch(&gSweetNetifRxErr, 1u, __ATOMIC_RELAXED);
++            if (_errn <= 16) {
++                IOLog("SAILFISH NETIF: rx ERR #%u rc=%d len=%u\n", _errn, (int)_rc, (unsigned)length);
++            }
++        }
++    }
++#else
+     ifnet_input_extended(_backingIfnet, packet, packet, &inputDeltas);
++#endif
+ }
+ 
+ UInt32 IONetworkInterface::flushInputQueue( void )
+@@ -1044,7 +1110,21 @@ bool IONetworkInterface::inputEvent(UInt32 type, void * data)
+                 event.unit                 = ifnet_unit(_backingIfnet);
+                 strncpy(&event.if_name[0], ifnet_name(_backingIfnet), IFNAMSIZ);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++                errno_t _evrc = ifnet_event(_backingIfnet, &event.header);
++                if (sweet_is_en0(_backingIfnet)) {
++                    __atomic_store_n(&gSweetNetifEvLastErr, (int32_t)_evrc, __ATOMIC_RELAXED);
++                    uint32_t _evn = __atomic_add_fetch(&gSweetNetifEvN, 1u, __ATOMIC_RELAXED);
++                    if (_evn <= 32) {
++                        IOLog("SAILFISH NETIF: event #%u type=%u code=%u status=%#x mtype=%#x spd=%llu rc=%d\n",
++                            _evn, (unsigned)type, (unsigned)event.header.event_code,
++                            (unsigned)linkData->linkStatus, (unsigned)linkData->linkType,
++                            (unsigned long long)linkData->linkSpeed, (int)_evrc);
++                    }
++                }
++#else
+                 ifnet_event(_backingIfnet, &event.header);
++#endif
+ 
+                 retain();
+                 if (thread_call_enter1(_inputEventThreadCall, (thread_call_param_t)(uintptr_t)type) == TRUE)
+@@ -1328,6 +1408,23 @@ SInt32 IONetworkInterface::syncSIOCGIFMEDIA(IONetworkController * ctr,
+     if (mediumDict)
+         mediumDict->release();
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++    if (sweet_is_en0(_backingIfnet)) {
++        static uint32_t gMediaDownLog, gMediaUpLog;
++        bool _act = (ifmr->ifm_status & IFM_ACTIVE) != 0;
++        if ((!_act && gMediaDownLog < 16) || (_act && gMediaUpLog < 16)) {
++            if (_act) {
++                gMediaUpLog++;
++            } else {
++                gMediaDownLog++;
++            }
++            IOLog("SAILFISH NETIF: SIOCGIFMEDIA sts=%#x cur=%#x act=%#x cnt=%d err=%d\n",
++                (unsigned)ifmr->ifm_status, (unsigned)ifmr->ifm_current,
++                (unsigned)ifmr->ifm_active, (int)ifmr->ifm_count, (int)error);
++        }
++    }
++#endif
++
+     return error;
+ }
+ 
+@@ -1533,6 +1630,14 @@ int IONetworkInterface::if_output( ifnet_t ifp, mbuf_t m )
+ 	if(self->_outputFilterFunc)
+ 		self->feedPacketOutputTap(m);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (sweet_is_en0(ifp)) {
++		uint32_t _txn = __atomic_add_fetch(&gSweetNetifTxN, 1u, __ATOMIC_RELAXED);
++		if (_txn <= 16) {
++			IOLog("SAILFISH NETIF: if_output #%u len=%u\n", _txn, (unsigned)mbuf_pkthdr_len(m));
++		}
++	}
++#endif
+ 	// Forward the packet to the registered output packet handler.
+ 	return ((self->_outTarget)->*(self->_outAction))(m, 0);
+ }
+diff --git a/iokit/Kernel/arm/SailfishWLAN.cpp b/iokit/Kernel/arm/SailfishWLAN.cpp
+index 7811eaf..7aff57c 100644
+--- a/iokit/Kernel/arm/SailfishWLAN.cpp
++++ b/iokit/Kernel/arm/SailfishWLAN.cpp
+@@ -39,6 +39,8 @@ extern "C" void sailfish_wlan_output(mbuf_t m);
+ extern "C" int sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len, const char *proc);
+ extern "C" void sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd, int ret);
+ extern "C" void sailfish_wlan_iokit_stats(uint32_t *out_cb, uint32_t *in_cb);
++extern "C" void sailfish_wlan_set_lqm(bool up);
++static inline bool sweet_streq(const char *a, const char *b) { if (!a || !b) return false; while (*a && *b && *a == *b) { a++; b++; } return *a == *b; }
+ 
+ static uint32_t gOutCb, gInCb;
+ 
+@@ -80,7 +82,7 @@ IO80211Interface::setUnitNumber(UInt16 unit)
+ SInt32
+ IO80211Interface::performCommand(IONetworkController *ctr, unsigned long cmd, void *arg0, void *arg1)
+ {
+-	static int logged;
++	static int logged, cfg_logged;
+ 	const char *pname = current_proc() ? proc_best_name(current_proc()) : "?";
+ 	if ((cmd == SIOCGA80211 || cmd == SIOCSA80211) && arg1) {
+ 		struct apple80211req *r = (struct apple80211req *)arg1;
+@@ -90,6 +92,9 @@ IO80211Interface::performCommand(IONetworkController *ctr, unsigned long cmd, vo
+ 	SInt32 ret = IOEthernetInterface::performCommand(ctr, cmd, arg0, arg1);
+ 	if (cmd == 0x80206910UL) {
+ 		sailfish_wlan_log_ifstate("SIOCSIFFLAGS", pname, cmd, (int)ret);
++	} else if (sweet_streq(pname, "configd") && cfg_logged < 80) {
++		cfg_logged++;
++		IOLog("SAILFISH WLAN: cfg-ioctl %#lx -> %d\n", cmd, (int)ret);
+ 	} else if (logged < 40) {
+ 		logged++;
+ 		IOLog("SAILFISH WLAN: ioctl %#lx from %s -> %d\n", cmd, pname, (int)ret);
+@@ -240,7 +245,9 @@ SailfishWLAN::attach(const uint8_t *mac)
+ {
+ 	if (mac) {
+ 		memcpy(fMac.bytes, mac, sizeof(fMac.bytes));
+-		setLinkStatus(kIONetworkLinkValid, fMedium);
++		int nullmed = 0;
++		(void)PE_parse_boot_argn("sailfishnullmedium", &nullmed, sizeof(nullmed));
++		setLinkStatus(kIONetworkLinkValid, nullmed ? NULL : fMedium);
+ 		if (attachInterface((IONetworkInterface **)&fNetif, true)) {
+ 			IOLog("SAILFISH WLAN: IO80211Interface attached\n");
+ 		} else {
+@@ -283,9 +290,12 @@ SailfishWLAN::event(uint32_t code, const void *data, uint32_t len)
+ void
+ SailfishWLAN::link(bool up)
+ {
+-	bool ok = setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, fMedium,
+-	    up ? WLAN_SPEED : 0);
+-	IOLog("SAILFISH WLAN: link %s (setLinkStatus=%u)\n", up ? "up" : "down", ok ? 1u : 0u);
++	int nullmed = 0;
++	(void)PE_parse_boot_argn("sailfishnullmedium", &nullmed, sizeof(nullmed));
++	sailfish_wlan_set_lqm(up);
++	bool ok = setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid,
++	    (up || !nullmed) ? fMedium : NULL, up ? WLAN_SPEED : 0);
++	IOLog("SAILFISH WLAN: link %s (setLinkStatus=%u nullmed=%d)\n", up ? "up" : "down", ok ? 1u : 0u, nullmed);
+ 	sailfish_wlan_log_ifstate(up ? "link-up" : "link-down", NULL, 0, ok ? 0 : -1);
+ }
+ 
