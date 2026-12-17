@@ -1,0 +1,331 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index a2e9563..986790e 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -1510,6 +1510,7 @@ extern void sailfish_wlan_iokit_input(mbuf_t m);
+ extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t len);  /* Apple80211 event for wifid */
+ extern void sailfish_wlan_iokit_stats(uint32_t *out_cb, uint32_t *in_cb);
+ void sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd, int ret);
++bool sailfish_wlan_log_enabled(void);
+ extern void sailfish_wlan_netif_stats(uint32_t *rx_ok, uint32_t *rx_err, int32_t *rx_last_err,
+     uint32_t *ev_n, int32_t *ev_last_err, uint32_t *tx_if_n);
+ void sailfish_wlan_set_lqm(bool up);
+@@ -3123,9 +3124,24 @@ sailfish_wlan_set_lqm(bool up)
+ 	    up ? "up" : "down", before, after, (int)rc, lqm_fix);
+ }
+ 
++bool
++sailfish_wlan_log_enabled(void)
++{
++	static int state = -1;
++	if (state < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("sailfishlog", &v, sizeof(v));
++		state = v ? 1 : 0;
++	}
++	return state != 0;
++}
++
+ void
+ sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd, int ret)
+ {
++	if (!sailfish_wlan_log_enabled()) {
++		return;
++	}
+ 	ifnet_t ifp = NULL;
+ 	if (ifnet_find_by_name("en0", &ifp) != 0 || !ifp) {
+ 		printf("SAILFISH WLAN: IFSTATE %s: no en0\n", tag ? tag : "?");
+@@ -3482,20 +3498,22 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 	if (n) {
+ 		err = copyout(w, data, n < *len ? n : *len);
+ 	}
+-	bool important = type == 1 || type == 2 || type == 4 || type == 8 || type == 9 || type == 10 ||
+-	    type == 13 || type == 16 || type == 18 || type == 20 || type == 21 || type == 22 ||
+-	    type == 51 || type == 103 || type == 346 || type == 387 || type == 390;
+-	uint8_t lim = important ? 6 : 2;
+-	static uint32_t non_wifid_seen;
+-	bool is_non_wifid = proc && strcmp(proc, "wifid") != 0 && non_wifid_seen < 80;
+-	if ((is_non_wifid || seen[up ? 1 : 0][set ? 1 : 0][type & 0x1ff] < lim) && type != A80211_SCAN_RESULT) {
+-		if (is_non_wifid) {
+-			non_wifid_seen++;
+-		} else {
+-			seen[up ? 1 : 0][set ? 1 : 0][type & 0x1ff]++;
++	if (sailfish_wlan_log_enabled()) {
++		bool important = type == 1 || type == 2 || type == 4 || type == 8 || type == 9 || type == 10 ||
++		    type == 13 || type == 16 || type == 18 || type == 20 || type == 21 || type == 22 ||
++		    type == 51 || type == 103 || type == 346 || type == 387 || type == 390;
++		uint8_t lim = important ? 6 : 2;
++		static uint32_t non_wifid_seen;
++		bool is_non_wifid = proc && strcmp(proc, "wifid") != 0 && non_wifid_seen < 80;
++		if ((is_non_wifid || seen[up ? 1 : 0][set ? 1 : 0][type & 0x1ff] < lim) && type != A80211_SCAN_RESULT) {
++			if (is_non_wifid) {
++				non_wifid_seen++;
++			} else {
++				seen[up ? 1 : 0][set ? 1 : 0][type & 0x1ff]++;
++			}
++			printf("SAILFISH 80211: %s %u (%s up=%u) val %d len %u -> %d\n",
++			    set ? "set" : "get", type, proc ? proc : "?", up ? 1u : 0u, *val, *len, err);
+ 		}
+-		printf("SAILFISH 80211: %s %u (%s up=%u) val %d len %u -> %d\n",
+-		    set ? "set" : "get", type, proc ? proc : "?", up ? 1u : 0u, *val, *len, err);
+ 	}
+ 	if (wl_a80211_lock) {
+ 		lck_mtx_unlock(wl_a80211_lock);
+@@ -3788,30 +3806,36 @@ wl_run(void)
+ 		}
+ 		if (wl_ms() >= next) {                  /* status every 10 s */
+ 			next += 10000;
+-			uint32_t cb_out = 0, cb_in = 0;
+-			sailfish_wlan_iokit_stats(&cb_out, &cb_in);
+ 			lck_mtx_lock(wl_ifq_lock);
+-			uint32_t oc = wl_out_calls, oq = wl_out_enqueued, od = wl_out_down;
+-			uint32_t of = wl_out_full, ofl = wl_out_flushed, ohi = wl_out_highwater, qcur = wl_ifq_count;
+-			bool up_now = wl_net_up, cur_now = wl_current_valid;
++			bool up_now = wl_net_up;
+ 			lck_mtx_unlock(wl_ifq_lock);
+-			printf("SAILFISH WLAN: run: tx %u (drop %u) rx %u, irqs %u, tx out %u, ifq %u, fw_ind %#x, ltssm %#x lnk %#x, %d.%d C (sensor %d.%d)\n", tx, txdrop,
+-			    wl_htt_rx - rx0, wl_irqs, (uint16_t)(wl_tx_id - wl_txc_n), qcur, rd(wl_bar, Q_FW_IND),
+-			    rd(wl_dbi, 0x728) & 0x3fu, rd(wl_dbi, DBI_LINK_STATUS) >> 16, wl_temp() / 10, (wl_temp() % 10 + 10) % 10,
+-			    wl_temp_max_id / 16, wl_temp_max_id % 16);
+ 			if (up_now && wl_conn_ms && wl_ms() - wl_conn_ms >= 15000u) {
+ 				wl_short_drops = 0;
+ 			}
+-			uint32_t n_rx_ok = 0, n_rx_err = 0, n_ev = 0, n_tx_if = 0;
+-			int32_t n_rx_rc = 0, n_ev_rc = 0;
+-			sailfish_wlan_netif_stats(&n_rx_ok, &n_rx_err, &n_rx_rc, &n_ev, &n_ev_rc, &n_tx_if);
+-			sailfish_wlan_log_ifstate("10s", NULL, 0, 0);
+-			printf("SAILFISH WLAN: diag: up=%u cur=%u cb_out=%u cb_in=%u out(%u/%u/%u/%u/%u/hi=%u) rx(up=%u/snap=%u/no=%u/v4=%u/v6=%u/arp=%u/oth=%u/iok=%u/mem=%u) netif(rxok=%u/rxerr=%u/rc=%d/ev=%u/evrc=%d/txif=%u) a80211(ok=%u/err=%u/sc=%u/sm=%u)\n",
+-			    up_now ? 1u : 0u, cur_now ? 1u : 0u, cb_out, cb_in,
+-			    oc, oq, od, of, ofl, ohi,
+-			    wl_rx_up, wl_rx_snap, wl_rx_nosnap, wl_rx_ipv4, wl_rx_ipv6, wl_rx_arp, wl_rx_other, wl_rx_to_iokit, wl_rx_nomem,
+-			    n_rx_ok, n_rx_err, (int)n_rx_rc, n_ev, (int)n_ev_rc, n_tx_if,
+-			    wl_a80211_cur_ok, wl_a80211_cur_err, wl_scan_cached, wl_a80211_scan_match);
++			if (sailfish_wlan_log_enabled()) {
++				uint32_t cb_out = 0, cb_in = 0;
++				uint32_t n_rx_ok = 0, n_rx_err = 0, n_ev = 0, n_tx_if = 0;
++				int32_t n_rx_rc = 0, n_ev_rc = 0;
++				sailfish_wlan_iokit_stats(&cb_out, &cb_in);
++				lck_mtx_lock(wl_ifq_lock);
++				uint32_t oc = wl_out_calls, oq = wl_out_enqueued, od = wl_out_down;
++				uint32_t of = wl_out_full, ofl = wl_out_flushed, ohi = wl_out_highwater, qcur = wl_ifq_count;
++				bool cur_now = wl_current_valid;
++				up_now = wl_net_up;
++				lck_mtx_unlock(wl_ifq_lock);
++				printf("SAILFISH WLAN: run: tx %u (drop %u) rx %u, irqs %u, tx out %u, ifq %u, fw_ind %#x, ltssm %#x lnk %#x, %d.%d C (sensor %d.%d)\n", tx, txdrop,
++				    wl_htt_rx - rx0, wl_irqs, (uint16_t)(wl_tx_id - wl_txc_n), qcur, rd(wl_bar, Q_FW_IND),
++				    rd(wl_dbi, 0x728) & 0x3fu, rd(wl_dbi, DBI_LINK_STATUS) >> 16, wl_temp() / 10, (wl_temp() % 10 + 10) % 10,
++				    wl_temp_max_id / 16, wl_temp_max_id % 16);
++				sailfish_wlan_netif_stats(&n_rx_ok, &n_rx_err, &n_rx_rc, &n_ev, &n_ev_rc, &n_tx_if);
++				sailfish_wlan_log_ifstate("10s", NULL, 0, 0);
++				printf("SAILFISH WLAN: diag: up=%u cur=%u cb_out=%u cb_in=%u out(%u/%u/%u/%u/%u/hi=%u) rx(up=%u/snap=%u/no=%u/v4=%u/v6=%u/arp=%u/oth=%u/iok=%u/mem=%u) netif(rxok=%u/rxerr=%u/rc=%d/ev=%u/evrc=%d/txif=%u) a80211(ok=%u/err=%u/sc=%u/sm=%u)\n",
++				    up_now ? 1u : 0u, cur_now ? 1u : 0u, cb_out, cb_in,
++				    oc, oq, od, of, ofl, ohi,
++				    wl_rx_up, wl_rx_snap, wl_rx_nosnap, wl_rx_ipv4, wl_rx_ipv6, wl_rx_arp, wl_rx_other, wl_rx_to_iokit, wl_rx_nomem,
++				    n_rx_ok, n_rx_err, (int)n_rx_rc, n_ev, (int)n_ev_rc, n_tx_if,
++				    wl_a80211_cur_ok, wl_a80211_cur_err, wl_scan_cached, wl_a80211_scan_match);
++			}
+ 		}
+ 		mbuf_t m = NULL;
+ 		lck_mtx_lock(wl_ifq_lock);
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 906e679..b4f6228 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -541,6 +541,12 @@ perf_thread(void *arg, wait_result_t result)
+ 		perf_bandwidth(c);
+ 	}
+ 	thread_bind(NULL);
++	int perf_on = 1;
++	(void)PE_parse_boot_argn("sweetperf", &perf_on, sizeof(perf_on));
++	if (!perf_on) {
++		printf("SWEET PERF: periodic monitor off (sweetperf=0)\n");
++		return;
++	}
+ 	top_gen = 1;
+ 	perf_top(0);
+ 	uint64_t swaps = 0, presents = 0, pabs = 0, t = mach_absolute_time(), gap[4] = {0};
+@@ -631,12 +637,8 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
+-	int enabled = 1;
++	/* Always launch perf_thread so perf_clocks() and sweetddr run even with sweetperf=0. */
+ 	thread_t thread;
+-	(void)PE_parse_boot_argn("sweetperf", &enabled, sizeof(enabled));
+-	if (!enabled) {
+-		return;
+-	}
+ 	if (kernel_thread_start(perf_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ece474b..1a2d409 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -135,6 +135,9 @@
+ #include <mach_debug/mach_debug_types.h>
+ 
+ #include <kern/sched_prim.h> /* thread_wakeup() */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/clock.h>
++#endif
+ #include <kern/affinity.h>
+ #include <kern/assert.h>
+ #include <kern/task.h>
+@@ -479,6 +482,21 @@ sweet_exec_denied(const char *name)
+ 	return false;
+ }
+ 
++static bool
++sweet_exec_log_on(void)
++{
++	static int state = -1;
++	if (state < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("sweetexeclog", &v, sizeof(v));
++		state = v ? 1 : 0;
++	}
++	return state != 0;
++}
++
++static int sweet_deny_chan;
++static uint32_t sweet_deny_logged;
++
+ /*
+  * Boot-arg sweetenv=NAME:VAR=VAL[,VAR=VAL...] appends VAR=VAL to the
+  * environment of every executable whose file name is NAME, e.g.
+@@ -2311,7 +2329,18 @@ again:
+ 			}
+ 		}
+ 		if (sweet_exec_denied(base)) {
+-			printf("exec %s denied (sweetdeny)\n", base);
++			if (sweet_exec_log_on() || sweet_deny_logged < 16u) {
++				sweet_deny_logged++;
++				printf("exec %s denied (sweetdeny)\n", base);
++			}
++			int delay_s = 2;
++			(void)PE_parse_boot_argn("sweetdenydelay", &delay_s, sizeof(delay_s));
++			if (delay_s > 0) {
++				uint64_t dl;
++				clock_interval_to_deadline((uint32_t)delay_s, NSEC_PER_SEC, &dl);
++				(void)assert_wait_deadline(&sweet_deny_chan, THREAD_ABORTSAFE, dl);
++				(void)thread_block(THREAD_CONTINUE_NULL);
++			}
+ 			error = EACCES;
+ 		}
+ 	}
+@@ -7538,8 +7567,10 @@ process_signature(proc_t p, struct image_params *imgp)
+ 				goto done;
+ 			}
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-			/* SWEET runs every iOS binary this way: one short line per exec. */
+-			printf("exec %s\n", p->p_name);
++			/* SWEET runs every iOS binary this way; quiet unless sweetexeclog=1. */
++			if (sweet_exec_log_on()) {
++				printf("exec %s\n", p->p_name);
++			}
+ #else
+ 			printf("Allowing spawn of iOS binary %s since it has "
+ 			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
+diff --git a/bsd/net/dlil.c b/bsd/net/dlil.c
+index ddc5f41..b6a56b5 100644
+--- a/bsd/net/dlil.c
++++ b/bsd/net/dlil.c
+@@ -932,6 +932,16 @@ ifnet_is_low_latency(ifnet_t ifp)
+ boolean_t
+ ifnet_needs_compat(ifnet_t ifp)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (ifp->if_type == IFT_ETHER &&
++	    ifp->if_unit == 0 &&
++	    ifp->if_name[0] == 'e' && ifp->if_name[1] == 'n' &&
++	    ifp->if_name[2] == '\0' &&
++	    IFNET_IS_WIFI(ifp) &&
++	    !(ifp->if_eflags & IFEF_TXSTART)) {
++		return FALSE;
++	}
++#endif
+ 	if ((if_attach_nx & IF_ATTACH_NX_NETIF_COMPAT) == 0) {
+ 		return FALSE;
+ 	}
+diff --git a/iokit/IOKit/network/IONetworkInterface.cpp b/iokit/IOKit/network/IONetworkInterface.cpp
+index 19a16ca..4c7e363 100644
+--- a/iokit/IOKit/network/IONetworkInterface.cpp
++++ b/iokit/IOKit/network/IONetworkInterface.cpp
+@@ -65,6 +65,7 @@ extern "C" {
+ #include "TargetConditionals.h"
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" bool sailfish_wlan_log_enabled(void);
+ static uint32_t gSweetNetifRxOk, gSweetNetifRxErr, gSweetNetifEvN, gSweetNetifTxN;
+ static int32_t gSweetNetifRxLastErr, gSweetNetifEvLastErr;
+ 
+@@ -866,7 +867,7 @@ void IONetworkInterface::pushInputPacket( mbuf_t packet, uint32_t length )
+     if (sweet_is_en0(_backingIfnet)) {
+         if (_rc == 0) {
+             uint32_t _ok = __atomic_add_fetch(&gSweetNetifRxOk, 1u, __ATOMIC_RELAXED);
+-            if (_ok <= 8) {
++            if (_ok <= 8 && sailfish_wlan_log_enabled()) {
+                 IOLog("SAILFISH NETIF: rx ok #%u len=%u\n", _ok, (unsigned)length);
+             }
+         } else {
+@@ -1115,7 +1116,7 @@ bool IONetworkInterface::inputEvent(UInt32 type, void * data)
+                 if (sweet_is_en0(_backingIfnet)) {
+                     __atomic_store_n(&gSweetNetifEvLastErr, (int32_t)_evrc, __ATOMIC_RELAXED);
+                     uint32_t _evn = __atomic_add_fetch(&gSweetNetifEvN, 1u, __ATOMIC_RELAXED);
+-                    if (_evn <= 32) {
++                    if (_evn <= 32 && sailfish_wlan_log_enabled()) {
+                         IOLog("SAILFISH NETIF: event #%u type=%u code=%u status=%#x mtype=%#x spd=%llu rc=%d\n",
+                             _evn, (unsigned)type, (unsigned)event.header.event_code,
+                             (unsigned)linkData->linkStatus, (unsigned)linkData->linkType,
+@@ -1409,7 +1410,7 @@ SInt32 IONetworkInterface::syncSIOCGIFMEDIA(IONetworkController * ctr,
+         mediumDict->release();
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-    if (sweet_is_en0(_backingIfnet)) {
++    if (sweet_is_en0(_backingIfnet) && sailfish_wlan_log_enabled()) {
+         static uint32_t gMediaDownLog, gMediaUpLog;
+         bool _act = (ifmr->ifm_status & IFM_ACTIVE) != 0;
+         if ((!_act && gMediaDownLog < 16) || (_act && gMediaUpLog < 16)) {
+@@ -1633,7 +1634,7 @@ int IONetworkInterface::if_output( ifnet_t ifp, mbuf_t m )
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	if (sweet_is_en0(ifp)) {
+ 		uint32_t _txn = __atomic_add_fetch(&gSweetNetifTxN, 1u, __ATOMIC_RELAXED);
+-		if (_txn <= 16) {
++		if (_txn <= 16 && sailfish_wlan_log_enabled()) {
+ 			IOLog("SAILFISH NETIF: if_output #%u len=%u\n", _txn, (unsigned)mbuf_pkthdr_len(m));
+ 		}
+ 	}
+diff --git a/iokit/Kernel/arm/SailfishWLAN.cpp b/iokit/Kernel/arm/SailfishWLAN.cpp
+index 7aff57c..d3e6ff8 100644
+--- a/iokit/Kernel/arm/SailfishWLAN.cpp
++++ b/iokit/Kernel/arm/SailfishWLAN.cpp
+@@ -40,6 +40,7 @@ extern "C" int sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_a
+ extern "C" void sailfish_wlan_log_ifstate(const char *tag, const char *proc, unsigned long cmd, int ret);
+ extern "C" void sailfish_wlan_iokit_stats(uint32_t *out_cb, uint32_t *in_cb);
+ extern "C" void sailfish_wlan_set_lqm(bool up);
++extern "C" bool sailfish_wlan_log_enabled(void);
+ static inline bool sweet_streq(const char *a, const char *b) { if (!a || !b) return false; while (*a && *b && *a == *b) { a++; b++; } return *a == *b; }
+ 
+ static uint32_t gOutCb, gInCb;
+@@ -92,12 +93,14 @@ IO80211Interface::performCommand(IONetworkController *ctr, unsigned long cmd, vo
+ 	SInt32 ret = IOEthernetInterface::performCommand(ctr, cmd, arg0, arg1);
+ 	if (cmd == 0x80206910UL) {
+ 		sailfish_wlan_log_ifstate("SIOCSIFFLAGS", pname, cmd, (int)ret);
+-	} else if (sweet_streq(pname, "configd") && cfg_logged < 80) {
+-		cfg_logged++;
+-		IOLog("SAILFISH WLAN: cfg-ioctl %#lx -> %d\n", cmd, (int)ret);
+-	} else if (logged < 40) {
+-		logged++;
+-		IOLog("SAILFISH WLAN: ioctl %#lx from %s -> %d\n", cmd, pname, (int)ret);
++	} else if (sailfish_wlan_log_enabled()) {
++		if (sweet_streq(pname, "configd") && cfg_logged < 80) {
++			cfg_logged++;
++			IOLog("SAILFISH WLAN: cfg-ioctl %#lx -> %d\n", cmd, (int)ret);
++		} else if (logged < 40) {
++			logged++;
++			IOLog("SAILFISH WLAN: ioctl %#lx from %s -> %d\n", cmd, pname, (int)ret);
++		}
+ 	}
+ 	return ret;
+ }
